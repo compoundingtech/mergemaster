@@ -304,17 +304,20 @@ fn fixture_tool(name: &str) -> std::path::PathBuf {
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .filter(|p| p.is_absolute())
         .map(|p| p.join(name))
-        .find(|p| {
-            let Ok(resolved) = p.canonicalize() else {
-                return false;
+        .find_map(|p| {
+            let resolved = p.canonicalize().ok()?;
+            let path = resolved.to_str()?;
+            let package = if name == "sh" {
+                "-bash-"
+            } else {
+                "-coreutils-"
             };
-            let path = resolved.to_string_lossy();
-            p.is_file()
-                && if name == "sh" {
-                    path.contains("-bash-")
-                } else {
-                    path.contains("-coreutils-")
-                }
+            if !path.starts_with("/nix/store/") || !path.contains(package) {
+                return None;
+            }
+            // Preserve multicall applet names without retaining mutable profile paths.
+            let named = resolved.parent()?.join(name);
+            named.is_file().then_some(named)
         })
         .unwrap_or_else(|| {
             panic!("missing pinned Nix test dependency {name}; use the declared tool environment")

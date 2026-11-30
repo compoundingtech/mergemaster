@@ -387,9 +387,10 @@ impl Transport for CurlTransport {
         }
         let timeout = timeout_seconds.min(MAX_TIMEOUT_SECONDS);
         let mut command = curl_command(&self.curl, path, etag, timeout);
-        let mut child = command
-            .spawn()
-            .map_err(|_| refused("cannot start discovery curl"))?;
+        let mut child = command.spawn().map_err(|error| HttpError::NotRun {
+            reason: format!("cannot start discovery curl: {error}"),
+            retry_at: None,
+        })?;
         let mut input = child
             .stdin
             .take()
