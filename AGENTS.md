@@ -9,13 +9,19 @@ runtime is allowed; neither substitutes for session independence.
 
 The lander may publish both reviewers' verdicts in one native PR COMMENT landing
 record whose immutable `commit_id` equals the reviewed head, with the lander's
-governed publication provenance. Name each reviewer, role and verdict, and
-explicitly assert the session independence above. Reviewers may instead publish
-their own native COMMENT reviews when able, with the same exact-head binding,
-reviewer identity, independence assertion and governed publication provenance.
-Issue-comment GOs, stale-head verdicts, mailbox messages and unattributed records
-do not count. Any current-head NO-GO blocks until that reviewer explicitly
-withdraws it and a fresh GO from that reviewer is recorded by either route.
+governed publication provenance. Name each reviewer, role, verdict and reviewer
+session, or a stable reference to the original review output identifying that
+session (for example, `agent://<name>` plus the harness session id). Explicitly
+assert the session independence above. The lander's own session counts as a
+reviewer only if it independently meets these requirements, and never if it
+wrote the change. Reviewers may instead publish their own native COMMENT reviews
+when able, with the same exact-head binding, reviewer/session identity,
+independence assertion and governed publication provenance.
+Issue-comment GOs, stale-head GOs, mailbox GOs and unattributed GOs do not count.
+A current-head NO-GO blocks regardless of the channel it arrived through, and
+the lander must include it in the landing record. It blocks until that reviewer
+explicitly withdraws it and a fresh GO from that reviewer is recorded by either
+route.
 This rule applies to all agent-authored PRs, including changes to this policy;
 there is no special author-agent allowlist or Fractal mailbox/seat requirement.
 
