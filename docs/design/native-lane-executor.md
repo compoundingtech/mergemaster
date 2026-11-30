@@ -58,20 +58,32 @@ Merge-group/queue streams are out of v0.16 scope; no queue events are fabricated
 
 ## 3. Durable work, coalescing and start ownership
 
-The ledger backend is undecided pending a measured bakeoff: bundled
-SQLite/rusqlite; atomic per-key JSON with a daemon lock; and shared state using
-conditional object-store writes/leases or GitHub refs/check-runs. Compare the
-code for generation supersession, atomic start claims, custody close, ETags and
-schedule occurrences; kill-9 crash safety; dependency cost; and a second host
-for failover versus shared load. Prototype only the operations needed to measure,
-then choose the simplest justified backend before executor implementation.
-See [the storage discussion](https://github.com/compoundingtech/mergemaster/issues/462).
-The scheduling interface must preserve the invariants below across backend choices.
+The initial backend is atomic per-key JSON with a lifetime daemon lock, chosen
+after the [measured bakeoff](https://github.com/compoundingtech/mergemaster/issues/462#issuecomment-7283931765)
+and [storage decision](https://github.com/compoundingtech/mergemaster/issues/462#issuecomment-7284146126).
+JSON and bundled SQLite had comparable model/crash results and implementation
+size; JSON avoids a new native dependency. Ship one production backend, behind
+a small scheduling boundary. Initial operation is single-host on a local
+filesystem, not multi-host failover or shared load. Do not place the ledger on
+NFS or mistake a local daemon lock for distributed coordination.
 Any local ledger directory is mode `0700`, owned only by the dedicated executor UID.
 The ledger is scheduling state, never signing, policy or custody authority.
 Protected admission and the signer independently verify authoritative bindings;
 ledger tampering must at worst delay work or produce NOT RUN, never authorize
 a different launcher/base or manufacture successful evidence.
+
+The `mergemaster-executor` library is the first implementation slice, not a
+partially functioning CLI or service. A committed cell replacement must sync
+the new file, atomically rename it within the same private directory, then sync
+that directory before acknowledging success. Creating the state directory must
+also sync its existing parent. Only absence means an empty cell; incompatible,
+corrupt, wrongly bound or unreadable records refuse instead.
+
+Work cells and HTTP discovery cursors are separate atomic records. Discovery
+must persist its idempotent work changes before advancing the corresponding
+ETag; a crash can replay a page, never skip unapplied work. No cross-cell
+transaction or distributed fencing is implied. SIGKILL/reopen tests exercise
+the process-crash boundary; they are not a physical power-loss test.
 
 An event stream includes its subject: `pull_request:<number>`, `push:<ref>` or
 `schedule:<name>`. Thus the latest-pending key `(repository ID, lane, event stream)`
@@ -79,10 +91,13 @@ never lets one PR supersede another PR. Default-branch force pushes replace the
 observed target; commit timestamps do not determine ordering.
 
 A job binds repository ID/name, event stream, BASE/HEAD/tree, policy and input
-digests, launcher identity, generation and attempt number. Admission of the same
-immutable descriptor is idempotent. Keep at most one latest pending generation
-per key, plus any already-running attempt. Superseded attempts remain terminal
-audit records, never successful observations.
+digests, launcher identity, generation and attempt number. Ordinary admission of
+the same immutable descriptor is idempotent. Keep only the latest unstarted
+generation and any already-running generation in the scheduling cell; remove
+terminal and superseded rows. A bounded latest-admission checkpoint preserves
+generation ordering and unchanged-PR coalescing after completion. Execution
+audit and signed observations belong outside the live ledger, never to a
+forever-growing per-key history.
 
 A PR generation is created for a newly observed PR head or an explicit retry,
 not every main advance. It binds the authenticated BASE snapshot it actually
@@ -151,11 +166,14 @@ An operator must supply a real launcher; there is no direct-exec fallback.
 
 Schedules are a real v0.16 `schedule` event, not fabricated pushes. Calendars are
 UTC-only in this release; e.g. Saturday 04:00 UTC with a 5400-second total heavy hold.
-Within each repository/lane, persist `(schedule name, occurrence instant)` as the
-admission identity, using a canonical UTC instant. Restart cannot enqueue it as
-fresh work. Retries retain that identity and increment the attempt. Missed occurrences coalesce to one current
-target, not a backlog. Preparation, execution and drain fit the total hold;
-admission wait has its own bound. Record the occurrence and actual exact main head.
+Within each repository/lane/schedule key, persist the latest admitted canonical
+UTC instant as a watermark. Replayed or older occurrences refuse without
+changing state; restart cannot enqueue them as fresh work. An explicit retry
+retains that occurrence identity. Attempt numbers use a persisted monotonic
+counter, not retained closed-attempt records or a finite lifetime quota. Missed
+occurrences coalesce to one current target, not a backlog. Preparation,
+execution and drain fit the total hold; admission wait has its own bound.
+Record the occurrence and actual exact main head.
 
 ## 5. Three trust domains, attested observations and publication
 
