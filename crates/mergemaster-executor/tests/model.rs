@@ -1,7 +1,6 @@
 use mergemaster_executor::model::{
-    AttemptHandle, CancellationReason, Closure, Command, Completion, CustodyObservation,
-    EventStream, MAX_ATTEMPTS, MAX_GENERATIONS, MAX_OCCURRENCES, Occurrence, Stage, TerminalReason,
-    TransitionError, WorkDescriptor, WorkKey, WorkState,
+    AttemptHandle, CancellationReason, Command, Completion, CustodyObservation, EventStream,
+    Occurrence, Stage, TransitionError, WorkDescriptor, WorkKey, WorkState,
 };
 
 fn key(stream: EventStream) -> WorkKey {
@@ -13,6 +12,12 @@ fn key(stream: EventStream) -> WorkKey {
 }
 fn pr() -> WorkState {
     WorkState::new(key(EventStream::PullRequest { number: 7 })).unwrap()
+}
+fn scheduled() -> WorkState {
+    WorkState::new(key(EventStream::Schedule {
+        name: "weekly".into(),
+    }))
+    .unwrap()
 }
 fn descriptor(head: u64) -> WorkDescriptor {
     WorkDescriptor {
@@ -35,10 +40,23 @@ fn handle(attempt: u64) -> AttemptHandle {
         attempt,
     }
 }
+fn occurrence(seconds: i64) -> Occurrence {
+    Occurrence {
+        name: "weekly".into(),
+        unix_seconds_utc: seconds,
+    }
+}
 fn observe(generation: u64) -> Command {
     Command::Observe {
         generation,
         descriptor: descriptor(generation),
+    }
+}
+fn admit(generation: u64, seconds: i64) -> Command {
+    Command::AdmitOccurrence {
+        generation,
+        descriptor: descriptor(generation),
+        occurrence: occurrence(seconds),
     }
 }
 fn start(generation: u64, attempt: u64) -> Command {
@@ -46,6 +64,20 @@ fn start(generation: u64, attempt: u64) -> Command {
         generation,
         descriptor: descriptor(generation),
         handle: handle(attempt),
+    }
+}
+fn complete(generation: u64, attempt: u64, completion: Completion) -> Command {
+    Command::Complete {
+        generation,
+        handle: handle(attempt),
+        completion,
+    }
+}
+fn recover(generation: u64, attempt: u64, observation: CustodyObservation) -> Command {
+    Command::Recover {
+        generation,
+        handle: handle(attempt),
+        observation,
     }
 }
 fn refusal(state: &mut WorkState, command: Command) -> TransitionError {
@@ -74,15 +106,15 @@ fn pr_subjects_are_independent_and_main_advances_do_not_retarget() {
             .generation,
         Some(1)
     );
-    assert_eq!(first.desired().unwrap().descriptor, descriptor(1));
+    assert_eq!(first.desired().unwrap().admission.descriptor, descriptor(1));
     first
         .apply(Command::Retry {
             generation: 2,
             descriptor: moved.clone(),
         })
         .unwrap();
-    assert_eq!(first.desired().unwrap().descriptor, moved);
-    assert_eq!(second.desired().unwrap().number, 10);
+    assert_eq!(first.desired().unwrap().admission.descriptor, moved);
+    assert_eq!(second.desired().unwrap().admission.number, 10);
     assert_ne!(first.key(), second.key());
 }
 
@@ -115,12 +147,8 @@ fn immutable_generation_and_strict_start_cas() {
         .unwrap();
     assert_eq!(state.desired().unwrap().stage, Stage::WaitingAdmission {});
     state.apply(observe(2)).unwrap();
-    assert_eq!(
-        state.generations()[0].stage,
-        Stage::Terminal {
-            reason: TerminalReason::Superseded {}
-        }
-    );
+    assert_eq!(state.generations().len(), 1);
+    assert_eq!(state.generations()[0].admission.number, 2);
     refusal(&mut state, start(1, 1));
     refusal(
         &mut state,
@@ -143,19 +171,15 @@ fn immutable_generation_and_strict_start_cas() {
         },
     );
     state.apply(observe(3)).unwrap();
+    assert_eq!(state.generations().len(), 2);
     assert!(matches!(
         refusal(&mut state, start(3, 2)),
         TransitionError::AlreadyRunning { .. }
     ));
-    state
-        .apply(Command::Complete {
-            generation: 2,
-            handle: handle(1),
-            completion: Completion::Completed,
-        })
-        .unwrap();
+    state.apply(complete(2, 1, Completion::Completed)).unwrap();
     state.apply(start(3, 2)).unwrap();
-    assert_eq!(state.running().unwrap().number, 3);
+    assert_eq!(state.running().unwrap().admission.number, 3);
+    refusal(&mut state, observe(1));
 }
 
 #[test]
@@ -188,22 +212,13 @@ fn every_close_reason_cancels_unstarted_but_preserves_running_custody() {
                     .unwrap();
             }
             state.apply(Command::Close { reason }).unwrap();
-            assert_eq!(state.running().unwrap().number, 1);
-            assert_eq!(
-                state.desired().unwrap().stage,
-                Stage::Terminal {
-                    reason: TerminalReason::Closed { reason }
-                }
-            );
+            assert_eq!(state.running().unwrap().admission.number, 1);
+            assert!(state.desired().is_none());
+            assert_eq!(state.generations().len(), 1);
             refusal(&mut state, start(2, 2));
             refusal(&mut state, observe(3));
-            state
-                .apply(Command::Complete {
-                    generation: 1,
-                    handle: handle(1),
-                    completion: Completion::Failed,
-                })
-                .unwrap();
+            state.apply(complete(1, 1, Completion::Failed)).unwrap();
+            assert!(state.generations().is_empty());
             state.apply(Command::Reopen {}).unwrap();
             state
                 .apply(Command::Observe {
@@ -211,16 +226,16 @@ fn every_close_reason_cancels_unstarted_but_preserves_running_custody() {
                     descriptor: descriptor(2),
                 })
                 .unwrap();
-            assert_eq!(state.desired().unwrap().number, 3);
+            assert_eq!(state.desired().unwrap().admission.number, 3);
             state.validate().unwrap();
         }
     }
 }
 
 #[test]
-fn exact_recovery_requeues_with_incremented_attempt_and_retains_closures() {
+fn exact_recovery_requeues_with_incremented_attempt_without_history() {
     let h = handle(1);
-    let observations = [
+    for observation in [
         CustodyObservation::Terminal { handle: h.clone() },
         CustodyObservation::Gone {
             host: h.host.clone(),
@@ -231,41 +246,31 @@ fn exact_recovery_requeues_with_incremented_attempt_and_retains_closures() {
             host: h.host.clone(),
             boot_id: "11111111-2222-3333-4444-555555555555".into(),
         },
-    ];
-    for observation in observations {
+    ] {
         let mut state = pr();
         state.apply(observe(1)).unwrap();
         state.apply(start(1, 1)).unwrap();
-        let live = Command::Recover {
-            generation: 1,
-            handle: h.clone(),
-            observation: CustodyObservation::Live { handle: h.clone() },
-        };
-        assert!(!state.apply(live).unwrap().changed);
-        let close = Command::Recover {
-            generation: 1,
-            handle: h.clone(),
-            observation: observation.clone(),
-        };
-        state.apply(close.clone()).unwrap();
+        assert!(
+            !state
+                .apply(recover(
+                    1,
+                    1,
+                    CustodyObservation::Live { handle: h.clone() }
+                ))
+                .unwrap()
+                .changed
+        );
+        state.apply(recover(1, 1, observation.clone())).unwrap();
         assert_eq!(state.desired().unwrap().stage, Stage::Pending {});
-        assert!(!state.apply(close.clone()).unwrap().changed);
+        assert!(state.desired().unwrap().attempt.is_none());
         refusal(&mut state, start(1, 1));
         state.apply(start(1, 2)).unwrap();
-        assert!(!state.apply(close).unwrap().changed);
+        refusal(&mut state, recover(1, 1, observation));
         assert_eq!(
-            state.desired().unwrap().attempts[0].closure,
-            Some(Closure::Recovery { observation })
+            state.desired().unwrap().attempt.as_ref().unwrap().handle,
+            handle(2)
         );
-        assert_eq!(state.desired().unwrap().attempts[1].closure, None);
-        refusal(
-            &mut state,
-            Command::Complete {
-                generation: 1,
-                handle: h.clone(),
-                completion: Completion::Completed,
-            },
-        );
+        refusal(&mut state, complete(1, 1, Completion::Completed));
         state.validate().unwrap();
     }
 }
@@ -289,6 +294,11 @@ fn unknown_and_mismatched_custody_never_changes_state() {
             boot_id: h.boot_id.clone(),
             unit: "other.service".into(),
         },
+        CustodyObservation::Gone {
+            host: h.host.clone(),
+            boot_id: "11111111-2222-3333-4444-555555555555".into(),
+            unit: h.unit.clone(),
+        },
         CustodyObservation::Rebooted {
             host: "other.example".into(),
             boot_id: "11111111-2222-3333-4444-555555555555".into(),
@@ -298,29 +308,13 @@ fn unknown_and_mismatched_custody_never_changes_state() {
             boot_id: h.boot_id.clone(),
         },
     ] {
-        refusal(
-            &mut state,
-            Command::Recover {
-                generation: 1,
-                handle: h.clone(),
-                observation,
-            },
-        );
+        refusal(&mut state, recover(1, 1, observation));
     }
-    let complete = Command::Complete {
-        generation: 1,
-        handle: h.clone(),
-        completion: Completion::NotRun,
-    };
-    state.apply(complete.clone()).unwrap();
-    assert!(!state.apply(complete).unwrap().changed);
+    state.apply(complete(1, 1, Completion::NotRun)).unwrap();
+    refusal(&mut state, complete(1, 1, Completion::NotRun));
     refusal(
         &mut state,
-        Command::Recover {
-            generation: 1,
-            handle: h.clone(),
-            observation: CustodyObservation::Live { handle: h },
-        },
+        recover(1, 1, CustodyObservation::Live { handle: h }),
     );
 }
 
@@ -339,145 +333,255 @@ fn recovery_of_old_or_closed_work_never_replaces_new_pending_work() {
                 .unwrap();
         }
         state
-            .apply(Command::Recover {
-                generation: 1,
-                handle: handle(1),
-                observation: CustodyObservation::Terminal { handle: handle(1) },
-            })
+            .apply(recover(
+                1,
+                1,
+                CustodyObservation::Terminal { handle: handle(1) },
+            ))
             .unwrap();
-        assert_eq!(
-            state.generations()[0].stage,
-            Stage::Terminal {
-                reason: TerminalReason::NotRun {}
-            }
-        );
-        assert_eq!(state.desired().unwrap().number, 2);
-        assert_eq!(
-            state.desired().unwrap().stage,
-            if closed {
-                Stage::Terminal {
-                    reason: TerminalReason::Closed {
-                        reason: CancellationReason::Closed,
-                    },
-                }
-            } else {
-                Stage::Pending {}
-            }
-        );
+        assert!(state.running().is_none());
+        assert_eq!(state.generations().len(), usize::from(!closed));
+        if closed {
+            assert!(state.desired().is_none());
+        } else {
+            assert_eq!(state.desired().unwrap().admission.number, 2);
+            assert_eq!(state.desired().unwrap().stage, Stage::Pending {});
+        }
+        refusal(&mut state, complete(1, 1, Completion::Completed));
     }
 }
 
-fn scheduled() -> WorkState {
-    WorkState::new(key(EventStream::Schedule {
-        name: "weekly".into(),
-    }))
-    .unwrap()
-}
-fn occurrence(seconds: i64) -> Occurrence {
-    Occurrence {
-        name: "weekly".into(),
-        unix_seconds_utc: seconds,
-    }
-}
-fn admit(generation: u64, seconds: i64) -> Command {
-    Command::AdmitOccurrence {
-        generation,
-        descriptor: descriptor(generation),
-        occurrence: occurrence(seconds),
-    }
-}
 #[test]
-fn schedule_atomic_dedupe_retarget_coalescing_and_retry() {
+fn schedule_watermark_coalescing_replay_and_retry() {
     let mut state = scheduled();
     state.apply(admit(1, 100)).unwrap();
-    let duplicate = Command::AdmitOccurrence {
-        generation: 9,
-        descriptor: descriptor(1),
-        occurrence: occurrence(100),
-    };
-    assert_eq!(state.apply(duplicate).unwrap().generation, Some(1));
-    assert!(matches!(
-        refusal(&mut state, admit(2, 100)),
-        TransitionError::OccurrenceRetarget { .. }
-    ));
-    state.apply(admit(2, 200)).unwrap();
-    assert_eq!(
-        state.generations()[0].stage,
-        Stage::Terminal {
-            reason: TerminalReason::Superseded {}
-        }
-    );
-    state.apply(start(2, 1)).unwrap();
-    state
-        .apply(Command::Recover {
-            generation: 2,
-            handle: handle(1),
-            observation: CustodyObservation::Terminal { handle: handle(1) },
-        })
-        .unwrap();
-    state.apply(start(2, 2)).unwrap();
-    state
-        .apply(Command::Complete {
-            generation: 2,
-            handle: handle(2),
-            completion: Completion::Failed,
-        })
-        .unwrap();
-    state
-        .apply(Command::Retry {
-            generation: 3,
-            descriptor: descriptor(3),
-        })
-        .unwrap();
-    assert_eq!(state.desired().unwrap().occurrence, Some(occurrence(200)));
-    assert_eq!(state.occurrences().len(), 2);
-    state.apply(start(3, 3)).unwrap();
+    refusal(&mut state, admit(1, 100));
     refusal(
         &mut state,
         Command::AdmitOccurrence {
+            generation: 9,
+            descriptor: descriptor(1),
+            occurrence: occurrence(100),
+        },
+    );
+    refusal(&mut state, admit(2, 100));
+    state.apply(admit(2, 200)).unwrap();
+    assert_eq!(state.generations().len(), 1);
+    state.apply(start(2, 1)).unwrap();
+    state
+        .apply(Command::AdmitOccurrence {
+            generation: 3,
+            descriptor: descriptor(2),
+            occurrence: occurrence(300),
+        })
+        .unwrap();
+    assert_eq!(state.generations().len(), 2);
+    assert_eq!(state.running().unwrap().admission.number, 2);
+    assert_eq!(state.desired().unwrap().admission.number, 3);
+    state.apply(complete(2, 1, Completion::Failed)).unwrap();
+    let watermark = state.last_occurrence().unwrap().clone();
+    state
+        .apply(Command::Retry {
             generation: 4,
             descriptor: descriptor(4),
+        })
+        .unwrap();
+    assert_eq!(
+        state.desired().unwrap().admission.occurrence,
+        Some(occurrence(300))
+    );
+    assert_eq!(state.last_occurrence(), Some(&watermark));
+    state.apply(start(4, 2)).unwrap();
+    state.apply(complete(4, 2, Completion::Completed)).unwrap();
+    assert!(state.generations().is_empty());
+    assert!(state.desired().is_none());
+    assert_eq!(state.latest().unwrap().number, 4);
+    state
+        .apply(Command::Retry {
+            generation: 5,
+            descriptor: descriptor(5),
+        })
+        .unwrap();
+    assert_eq!(
+        state.desired().unwrap().admission.occurrence,
+        Some(occurrence(300))
+    );
+    for seconds in [100, 200, 299, 300] {
+        refusal(&mut state, admit(6, seconds));
+    }
+    refusal(
+        &mut state,
+        Command::AdmitOccurrence {
+            generation: 6,
+            descriptor: descriptor(6),
             occurrence: Occurrence {
                 name: "other".into(),
-                unix_seconds_utc: 300,
+                unix_seconds_utc: 400,
             },
         },
     );
-    refusal(&mut state, admit(4, -1));
-    refusal(&mut state, observe(4));
+    refusal(&mut state, admit(6, -1));
+    refusal(&mut state, observe(6));
     state.validate().unwrap();
 }
 
+fn assert_bounded(state: &WorkState, baseline: usize) {
+    assert!(state.generations().len() <= 2);
+    assert!(
+        state
+            .generations()
+            .iter()
+            .filter(|row| row.attempt.is_some())
+            .count()
+            <= 1
+    );
+    let bytes = serde_json::to_vec(state).unwrap();
+    // Fixed-size descriptors and handles: allow two live rows and growing decimal
+    // counters, but not accumulated closed attempts or terminal generations.
+    assert!(
+        bytes.len() <= baseline + 2048,
+        "unbounded ledger: {} bytes",
+        bytes.len()
+    );
+    let restored: WorkState = serde_json::from_slice(&bytes).unwrap();
+    restored.validate().unwrap();
+    assert_eq!(&restored, state);
+    assert_eq!(restored.next_attempt(), state.next_attempt());
+}
+
 #[test]
-fn visible_capacity_refusals_preserve_all_audit_records() {
-    let mut state = scheduled();
-    assert_eq!(MAX_GENERATIONS, MAX_OCCURRENCES);
-    for n in 1..=u64::try_from(MAX_OCCURRENCES).unwrap() {
-        state.apply(admit(n, i64::try_from(n).unwrap())).unwrap();
+fn ten_thousand_pushes_and_completions_keep_live_state_bounded() {
+    let mut state = WorkState::new(key(EventStream::Push {
+        reference: "refs/heads/main".into(),
+    }))
+    .unwrap();
+    let baseline = serde_json::to_vec(&state).unwrap().len();
+    for generation in 1..=10_000 {
+        state.apply(observe(generation)).unwrap();
+        assert_eq!(state.latest().unwrap().number, generation);
+        assert_eq!(state.generations().len(), 1);
+        assert_eq!(state.next_attempt().unwrap(), generation);
+        state.apply(start(generation, generation)).unwrap();
+        assert_bounded(&state, baseline);
+        state
+            .apply(complete(generation, generation, Completion::Completed))
+            .unwrap();
+        assert!(state.generations().is_empty());
+        assert!(state.desired().is_none());
+        assert_eq!(state.next_attempt().unwrap(), generation + 1);
+        assert_bounded(&state, baseline);
     }
-    assert!(matches!(
-        refusal(&mut state, admit(129, 129)),
-        TransitionError::Capacity { .. }
-    ));
-    assert_eq!(state.occurrences().len(), MAX_OCCURRENCES);
+    refusal(&mut state, observe(1));
+    refusal(&mut state, start(1, 10_001));
+    refusal(&mut state, complete(1, 1, Completion::Completed));
+    let before = state.clone();
+    let moved = descriptor(10_000);
+    assert!(
+        !state
+            .apply(Command::Observe {
+                generation: 10_001,
+                descriptor: moved
+            })
+            .unwrap()
+            .changed
+    );
+    assert_eq!(state, before);
+    state
+        .apply(Command::Retry {
+            generation: 10_001,
+            descriptor: descriptor(10_000),
+        })
+        .unwrap();
+    assert_eq!(state.desired().unwrap().admission.number, 10_001);
+}
+
+#[test]
+fn ten_thousand_occurrences_complete_without_replay_or_history_growth() {
+    let mut state = scheduled();
+    let baseline = serde_json::to_vec(&state).unwrap().len();
+    for generation in 1..=10_000 {
+        let seconds = i64::try_from(generation).unwrap() * 60;
+        state.apply(admit(generation, seconds)).unwrap();
+        assert_eq!(state.generations().len(), 1);
+        assert_eq!(state.last_occurrence().unwrap().generation, generation);
+        assert_eq!(
+            state.last_occurrence().unwrap().occurrence,
+            occurrence(seconds)
+        );
+        state.apply(start(generation, generation)).unwrap();
+        assert_bounded(&state, baseline);
+        state
+            .apply(complete(generation, generation, Completion::Completed))
+            .unwrap();
+        assert!(state.generations().is_empty());
+        assert_eq!(state.next_attempt().unwrap(), generation + 1);
+        refusal(&mut state, admit(generation, seconds));
+        refusal(&mut state, admit(generation + 1, seconds - 1));
+        assert_bounded(&state, baseline);
+    }
+    refusal(&mut state, admit(10_001, 60));
+    state.apply(admit(10_001, 600_060)).unwrap();
+    assert_eq!(state.desired().unwrap().admission.number, 10_001);
+}
+
+#[test]
+fn ten_thousand_recoveries_keep_only_active_custody_and_persist_counter() {
     let mut state = pr();
     state.apply(observe(1)).unwrap();
-    for attempt in 1..=u64::try_from(MAX_ATTEMPTS).unwrap() {
+    let baseline = serde_json::to_vec(&state).unwrap().len();
+    for attempt in 1..=10_000 {
+        assert_eq!(state.next_attempt().unwrap(), attempt);
         state.apply(start(1, attempt)).unwrap();
-        state
-            .apply(Command::Recover {
-                generation: 1,
-                handle: handle(attempt),
-                observation: CustodyObservation::Terminal {
-                    handle: handle(attempt),
-                },
-            })
-            .unwrap();
+        assert_bounded(&state, baseline);
+        let h = handle(attempt);
+        let observation = match attempt % 3 {
+            0 => CustodyObservation::Terminal { handle: h },
+            1 => CustodyObservation::Gone {
+                host: h.host,
+                boot_id: h.boot_id,
+                unit: h.unit,
+            },
+            _ => CustodyObservation::Rebooted {
+                host: h.host,
+                boot_id: "11111111-2222-3333-4444-555555555555".into(),
+            },
+        };
+        state.apply(recover(1, attempt, observation)).unwrap();
+        assert_eq!(state.generations().len(), 1);
+        assert!(state.desired().unwrap().attempt.is_none());
+        assert_eq!(state.desired().unwrap().stage, Stage::Pending {});
+        assert_eq!(state.next_attempt().unwrap(), attempt + 1);
+        assert_bounded(&state, baseline);
+        // Actually continue from decoded state, not just a serialization check.
+        state = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
     }
-    assert!(matches!(
-        refusal(&mut state, start(1, 257)),
-        TransitionError::Capacity { .. }
-    ));
+    state.apply(start(1, 10_001)).unwrap();
+    refusal(
+        &mut state,
+        recover(1, 1, CustodyObservation::Terminal { handle: handle(1) }),
+    );
+    assert_eq!(
+        state.running().unwrap().attempt.as_ref().unwrap().handle,
+        handle(10_001)
+    );
+}
+
+#[test]
+fn ten_thousand_pending_supersessions_preserve_running_custody() {
+    let mut state = pr();
+    state.apply(observe(1)).unwrap();
+    state.apply(start(1, 1)).unwrap();
+    let baseline = serde_json::to_vec(&state).unwrap().len();
+    for generation in 2..=10_001 {
+        state.apply(observe(generation)).unwrap();
+        assert_eq!(state.generations().len(), 2);
+        assert_eq!(state.running().unwrap().admission.number, 1);
+        assert_eq!(state.desired().unwrap().admission.number, generation);
+        assert_eq!(state.next_attempt().unwrap(), 2);
+        assert_bounded(&state, baseline);
+    }
+    state.apply(complete(1, 1, Completion::Completed)).unwrap();
+    state.apply(start(10_001, 2)).unwrap();
 }
 
 #[test]
@@ -486,44 +590,48 @@ fn malformed_unknown_and_incompatible_state_is_rejected() {
     state.apply(observe(1)).unwrap();
     state.apply(start(1, 1)).unwrap();
     let original = serde_json::to_value(&state).unwrap();
-    for (pointer, value) in [
+    for (pointer, replacement) in [
         ("/version", serde_json::json!(999)),
         ("/key/repository_id", serde_json::json!(0)),
         (
-            "/generations/0/descriptor/head",
+            "/generations/0/admission/descriptor/head",
             serde_json::json!("abcdef"),
         ),
         (
-            "/generations/0/attempts/0/handle/attempt",
+            "/generations/0/attempt/handle/attempt",
             serde_json::json!(9),
         ),
         (
             "/generations/0/stage",
             serde_json::json!({"kind":"pending"}),
         ),
-        ("/open", serde_json::json!(false)),
+        ("/attempt_counter", serde_json::json!(0)),
     ] {
-        let mut value_before = original.clone();
-        *value_before.pointer_mut(pointer).unwrap() = value;
-        // A closed key may legitimately retain its running attempt.
-        if pointer == "/open" {
-            serde_json::from_value::<WorkState>(value_before)
-                .unwrap()
-                .validate()
-                .unwrap();
-            continue;
-        }
-        let mut decoded: WorkState = serde_json::from_value(value_before).unwrap();
-        assert!(decoded.validate().is_err());
+        let mut value = original.clone();
+        *value.pointer_mut(pointer).unwrap() = replacement;
+        let mut decoded: WorkState = serde_json::from_value(value).unwrap();
+        assert!(decoded.validate().is_err(), "{pointer}");
         refusal(&mut decoded, Command::Reopen {});
     }
+    let mut closed = original.clone();
+    *closed.pointer_mut("/open").unwrap() = serde_json::json!(false);
+    assert!(
+        serde_json::from_value::<WorkState>(closed.clone())
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+    *closed.pointer_mut("/coalescing").unwrap() = serde_json::json!(false);
+    serde_json::from_value::<WorkState>(closed)
+        .unwrap()
+        .validate()
+        .unwrap();
     let mut unknown = original;
     unknown
         .as_object_mut()
         .unwrap()
         .insert("authority".into(), serde_json::json!(true));
     assert!(serde_json::from_value::<WorkState>(unknown).is_err());
-    assert!(serde_json::from_str::<Command>(r#"{"kind":"reopen","unknown":1}"#).is_err());
     assert!(WorkState::new(key(EventStream::PullRequest { number: 0 })).is_err());
     for value in ["a".repeat(39), "A".repeat(40), "g".repeat(40)] {
         let mut bad = descriptor(1);
@@ -538,164 +646,268 @@ fn malformed_unknown_and_incompatible_state_is_rejected() {
     }
 }
 
-// Independent small-state oracle: no production transition helpers or persistence
-// are used to decide acceptance. Enumerate every sequence of four operations.
+#[test]
+fn attempt_counter_overflow_refuses_without_mutation() {
+    let mut state = pr();
+    state.apply(observe(1)).unwrap();
+    let mut value = serde_json::to_value(&state).unwrap();
+    *value.pointer_mut("/attempt_counter").unwrap() = serde_json::json!(u64::MAX);
+    let mut exhausted: WorkState = serde_json::from_value(value).unwrap();
+    assert!(exhausted.next_attempt().is_err());
+    refusal(&mut exhausted, start(1, u64::MAX));
+}
+
+// The independent oracle keeps ALL ticket statuses and occurrence timestamps.
+// Projecting its unbounded history onto live tickets tests pruning without
+// copying the production representation's bounded rows or watermark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
     Pending,
     Preparing,
     Waiting,
     Running,
-    Done,
-    Superseded,
-    Closed,
+    Retired,
 }
 #[derive(Clone, Debug)]
 struct Oracle {
+    scheduled: bool,
     open: bool,
     jobs: Vec<Status>,
-    running: Option<usize>,
+    times: Vec<i64>,
+    heads: Vec<u64>,
+    owner: Option<(usize, u64)>,
     attempts: u64,
 }
 impl Oracle {
-    fn new() -> Self {
+    fn new(scheduled: bool) -> Self {
         Self {
+            scheduled,
             open: true,
             jobs: Vec::new(),
-            running: None,
+            times: Vec::new(),
+            heads: Vec::new(),
+            owner: None,
             attempts: 0,
         }
     }
     fn step(&mut self, event: usize) -> bool {
         let last = self.jobs.len().checked_sub(1);
         match event {
-            0 => {
-                if !self.open {
+            0 | 18 => {
+                if !self.open || (event == 18 && (!self.scheduled || last.is_none())) {
                     return false;
                 }
-                if let Some(i) = last
-                    && matches!(
-                        self.jobs[i],
-                        Status::Pending | Status::Preparing | Status::Waiting
-                    )
-                {
-                    self.jobs[i] = Status::Superseded;
-                }
-                self.jobs.push(Status::Pending);
-            }
-            1 | 2 => {
-                let Some(i) = last else {
-                    return false;
-                };
-                if !self.open {
-                    return false;
-                }
-                let target = if event == 1 {
-                    Status::Preparing
+                self.heads.push(if event == 18 {
+                    *self.heads.last().unwrap()
                 } else {
-                    Status::Waiting
-                };
-                if self.jobs[i] != target
-                    && !matches!(self.jobs[i], Status::Pending | Status::Preparing)
-                {
-                    return false;
-                }
-                self.jobs[i] = target;
-            }
-            3 => {
-                let Some(i) = last else {
-                    return false;
-                };
-                if !self.open
-                    || self.running.is_some()
-                    || !matches!(
-                        self.jobs[i],
-                        Status::Pending | Status::Preparing | Status::Waiting
-                    )
-                {
-                    return false;
-                }
-                self.jobs[i] = Status::Running;
-                self.running = Some(i);
-                self.attempts += 1;
-            }
-            4 => {
-                self.open = false;
+                    u64::try_from(self.jobs.len()).unwrap() + 1
+                });
                 for status in &mut self.jobs {
                     if matches!(
                         status,
                         Status::Pending | Status::Preparing | Status::Waiting
                     ) {
-                        *status = Status::Closed;
+                        *status = Status::Retired;
+                    }
+                }
+                self.jobs.push(Status::Pending);
+                if self.scheduled {
+                    self.times
+                        .push(i64::try_from(self.jobs.len()).unwrap() * 100);
+                }
+            }
+            1..=3 => {
+                let Some(i) = last else { return false };
+                if !self.open {
+                    return false;
+                }
+                let status = self.jobs[i];
+                match event {
+                    1 if matches!(status, Status::Pending | Status::Preparing) => {
+                        self.jobs[i] = Status::Preparing;
+                    }
+                    2 if matches!(
+                        status,
+                        Status::Pending | Status::Preparing | Status::Waiting
+                    ) =>
+                    {
+                        self.jobs[i] = Status::Waiting;
+                    }
+                    3 if self.owner.is_none()
+                        && matches!(
+                            status,
+                            Status::Pending | Status::Preparing | Status::Waiting
+                        ) =>
+                    {
+                        self.attempts += 1;
+                        self.owner = Some((i, self.attempts));
+                        self.jobs[i] = Status::Running;
+                    }
+                    _ => return false,
+                }
+            }
+            4 => {
+                self.open = false;
+                for status in &mut self.jobs {
+                    if *status != Status::Running {
+                        *status = Status::Retired;
                     }
                 }
             }
             5 => self.open = true,
-            6 | 7 => {
-                let Some(i) = self.running.take() else {
+            6 | 7 | 15 | 16 => {
+                let Some((i, _)) = self.owner.take() else {
                     return false;
                 };
-                self.jobs[i] = if event == 7 && self.open && Some(i) == last {
+                self.jobs[i] = if event != 6 && self.open && Some(i) == last {
                     Status::Pending
                 } else {
-                    Status::Done
+                    Status::Retired
                 };
             }
+            17 => return self.owner.is_some(),
+            // Replayed/older admissions and mismatched/unknown custody refuse.
             _ => return false,
         }
         true
     }
     fn command(&self, event: usize) -> Command {
         let generation = u64::try_from(self.jobs.len()).unwrap();
+        let (owned, attempt) = self
+            .owner
+            .map_or((0, 1), |(i, a)| (u64::try_from(i).unwrap() + 1, a));
+        let h = handle(attempt);
         match event {
+            0 if self.scheduled => {
+                admit(generation + 1, i64::try_from(generation + 1).unwrap() * 100)
+            }
             0 => observe(generation + 1),
             1 => Command::Prepare {
                 generation,
-                descriptor: descriptor(generation),
+                descriptor: descriptor(self.heads.last().copied().unwrap_or(0)),
             },
             2 => Command::WaitForAdmission {
                 generation,
-                descriptor: descriptor(generation),
+                descriptor: descriptor(self.heads.last().copied().unwrap_or(0)),
             },
-            3 => start(generation, self.attempts + 1),
+            3 => Command::ClaimStart {
+                generation,
+                descriptor: descriptor(self.heads.last().copied().unwrap_or(0)),
+                handle: handle(self.attempts + 1),
+            },
             4 => Command::Close {
                 reason: CancellationReason::Closed,
             },
             5 => Command::Reopen {},
-            6 => Command::Complete {
-                generation: self.running.map_or(0, |i| u64::try_from(i).unwrap() + 1),
-                handle: handle(self.attempts.max(1)),
-                completion: Completion::Completed,
-            },
-            _ => Command::Recover {
-                generation: self.running.map_or(0, |i| u64::try_from(i).unwrap() + 1),
-                handle: handle(self.attempts.max(1)),
-                observation: CustodyObservation::Terminal {
-                    handle: handle(self.attempts.max(1)),
+            6 => complete(owned, attempt, Completion::Completed),
+            8 if self.scheduled => admit(generation, self.times.last().copied().unwrap_or(100)),
+            9 if self.scheduled => admit(
+                if self.times.is_empty() {
+                    0
+                } else {
+                    generation + 1
                 },
+                self.times.last().copied().unwrap_or(100) - 1,
+            ),
+            18 if self.scheduled && !self.heads.is_empty() => Command::AdmitOccurrence {
+                generation: generation + 1,
+                descriptor: descriptor(*self.heads.last().unwrap()),
+                occurrence: occurrence(i64::try_from(generation + 1).unwrap() * 100),
             },
+            8 | 9 | 18 => observe(0),
+            _ => {
+                let mut other = h.clone();
+                other.invocation_id = "e".repeat(32);
+                let observation = match event {
+                    7 => CustodyObservation::Terminal { handle: h },
+                    10 => CustodyObservation::Live { handle: other },
+                    11 => CustodyObservation::Terminal { handle: other },
+                    12 => CustodyObservation::Unknown {},
+                    13 => CustodyObservation::Gone {
+                        host: h.host,
+                        boot_id: h.boot_id,
+                        unit: "other.service".into(),
+                    },
+                    14 => CustodyObservation::Rebooted {
+                        host: h.host,
+                        boot_id: h.boot_id,
+                    },
+                    15 => CustodyObservation::Gone {
+                        host: h.host,
+                        boot_id: h.boot_id,
+                        unit: h.unit,
+                    },
+                    16 => CustodyObservation::Rebooted {
+                        host: h.host,
+                        boot_id: "11111111-2222-3333-4444-555555555555".into(),
+                    },
+                    _ => CustodyObservation::Live { handle: h },
+                };
+                recover(owned, attempt, observation)
+            }
         }
     }
     fn compare(&self, state: &WorkState) {
-        assert_eq!(self.open, state.is_open());
-        assert_eq!(self.jobs.len(), state.generations().len());
-        assert_eq!(self.attempts + 1, state.next_attempt().unwrap());
-        for (expected, generation) in self.jobs.iter().zip(state.generations()) {
-            let actual = match &generation.stage {
-                Stage::Pending {} => Status::Pending,
-                Stage::Preparing {} => Status::Preparing,
-                Stage::WaitingAdmission {} => Status::Waiting,
-                Stage::Running {} => Status::Running,
-                Stage::Terminal {
-                    reason: TerminalReason::Superseded {},
-                } => Status::Superseded,
-                Stage::Terminal {
-                    reason: TerminalReason::Closed { .. },
-                } => Status::Closed,
-                Stage::Terminal { .. } => Status::Done,
+        assert_eq!(state.is_open(), self.open);
+        assert_eq!(state.next_attempt().unwrap(), self.attempts + 1);
+        let live: Vec<_> = self
+            .jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, status)| **status != Status::Retired)
+            .collect();
+        assert_eq!(state.generations().len(), live.len());
+        for ((i, status), row) in live.into_iter().zip(state.generations()) {
+            let number = u64::try_from(i).unwrap() + 1;
+            assert_eq!(row.admission.number, number);
+            assert_eq!(row.admission.descriptor, descriptor(self.heads[i]));
+            assert_eq!(
+                row.admission.occurrence,
+                self.scheduled
+                    .then(|| occurrence(i64::try_from(number).unwrap() * 100))
+            );
+            let expected = match status {
+                Status::Pending => Stage::Pending {},
+                Status::Preparing => Stage::Preparing {},
+                Status::Waiting => Stage::WaitingAdmission {},
+                Status::Running => Stage::Running {},
+                Status::Retired => unreachable!(),
             };
-            assert_eq!(*expected, actual);
+            assert_eq!(row.stage, expected);
+            assert_eq!(
+                row.attempt.as_ref().map(|attempt| attempt.handle.clone()),
+                self.owner
+                    .filter(|(owner, _)| *owner == i)
+                    .map(|(_, attempt)| handle(attempt))
+            );
         }
+        assert_eq!(
+            state.running().map(|row| row.admission.number),
+            self.owner.map(|(i, _)| u64::try_from(i).unwrap() + 1)
+        );
+        assert_eq!(
+            state.latest().map(|row| row.number),
+            (!self.jobs.is_empty()).then(|| u64::try_from(self.jobs.len()).unwrap())
+        );
+        assert_eq!(
+            state.desired().map(|row| row.admission.number),
+            self.jobs
+                .last()
+                .filter(|status| self.open && **status != Status::Retired)
+                .map(|_| u64::try_from(self.jobs.len()).unwrap())
+        );
+        assert_eq!(
+            state
+                .last_occurrence()
+                .map(|row| row.occurrence.unix_seconds_utc),
+            self.times.iter().copied().max()
+        );
+        assert_eq!(
+            state.last_occurrence().map(|row| row.generation),
+            self.times
+                .last()
+                .map(|_| u64::try_from(self.jobs.len()).unwrap())
+        );
         state.validate().unwrap();
     }
 }
@@ -703,7 +915,7 @@ fn explore(state: &WorkState, oracle: &Oracle, depth: usize, transitions: &mut u
     if depth == 0 {
         return;
     }
-    for event in 0..8 {
+    for event in 0..19 {
         let mut actual = state.clone();
         let mut expected = oracle.clone();
         let command = oracle.command(event);
@@ -723,11 +935,13 @@ fn explore(state: &WorkState, oracle: &Oracle, depth: usize, transitions: &mut u
         explore(&actual, &expected, depth - 1, transitions);
     }
 }
+
 #[test]
-fn independent_bounded_oracle_exceeds_1554_transitions() {
+fn independent_pr_and_schedule_oracle_covers_275120_transitions() {
     let mut transitions = 0;
-    explore(&pr(), &Oracle::new(), 4, &mut transitions);
-    assert_eq!(transitions, 4680);
+    explore(&pr(), &Oracle::new(false), 4, &mut transitions);
+    explore(&scheduled(), &Oracle::new(true), 4, &mut transitions);
+    assert_eq!(transitions, 275_120);
 }
 
 #[test]
@@ -764,17 +978,16 @@ fn push_order_uses_generation_not_commit_hash_or_timestamp() {
             descriptor: descriptor(1),
         })
         .unwrap();
-    assert_eq!(state.desired().unwrap().descriptor.head, descriptor(1).head);
     assert_eq!(
-        state.generations()[0].stage,
-        Stage::Terminal {
-            reason: TerminalReason::Superseded {}
-        }
+        state.desired().unwrap().admission.descriptor.head,
+        descriptor(1).head
     );
+    assert_eq!(state.generations().len(), 1);
+    assert_eq!(state.generations()[0].admission.number, 11);
 }
 
 #[test]
-fn schedule_retry_replay_remains_idempotent_after_later_occurrences() {
+fn pruned_retry_and_old_occurrence_replays_refuse() {
     let mut state = scheduled();
     state.apply(admit(1, 100)).unwrap();
     let retry = Command::Retry {
@@ -783,49 +996,120 @@ fn schedule_retry_replay_remains_idempotent_after_later_occurrences() {
     };
     state.apply(retry.clone()).unwrap();
     state.apply(admit(3, 200)).unwrap();
-    let before = state.clone();
-    assert!(!state.apply(retry).unwrap().changed);
-    assert_eq!(state, before);
-    assert_eq!(state.generations()[1].occurrence, Some(occurrence(100)));
+    refusal(&mut state, retry);
+    refusal(&mut state, admit(1, 100));
+    assert_eq!(state.generations().len(), 1);
+    assert_eq!(state.desired().unwrap().admission.number, 3);
+}
+
+fn strict<T: serde::de::DeserializeOwned + serde::Serialize>(value: &T) {
+    let mut encoded = serde_json::to_value(value).unwrap();
+    assert!(serde_json::from_value::<T>(encoded.clone()).is_ok());
+    encoded
+        .as_object_mut()
+        .unwrap()
+        .insert("unknown".into(), serde_json::json!(true));
+    assert!(serde_json::from_value::<T>(encoded).is_err());
 }
 
 #[test]
-fn generation_capacity_does_not_silently_evict_terminal_history() {
-    let mut state = pr();
-    for n in 1..=u64::try_from(MAX_GENERATIONS).unwrap() {
-        state.apply(observe(n)).unwrap();
+fn every_tagged_shape_rejects_unknown_fields() {
+    for stream in [
+        EventStream::PullRequest { number: 7 },
+        EventStream::Push {
+            reference: "refs/heads/main".into(),
+        },
+        EventStream::Schedule {
+            name: "weekly".into(),
+        },
+    ] {
+        strict(&stream);
     }
-    assert_eq!(
-        refusal(&mut state, observe(129)),
-        TransitionError::Capacity {
-            resource: "generations".into(),
-            limit: MAX_GENERATIONS
-        }
-    );
-    assert_eq!(state.generations().len(), MAX_GENERATIONS);
-    assert!(!state.apply(observe(1)).unwrap().changed);
-}
-
-#[test]
-fn every_empty_tagged_variant_rejects_unknown_fields() {
-    fn strict<T: serde::de::DeserializeOwned>(kind: &str) {
-        let mut value = serde_json::json!({"kind": kind});
-        assert!(serde_json::from_value::<T>(value.clone()).is_ok());
-        value
-            .as_object_mut()
-            .unwrap()
-            .insert("unknown".into(), serde_json::json!(true));
-        assert!(serde_json::from_value::<T>(value).is_err());
+    for command in [
+        observe(1),
+        Command::Retry {
+            generation: 2,
+            descriptor: descriptor(2),
+        },
+        admit(1, 100),
+        Command::Reopen {},
+        Command::Close {
+            reason: CancellationReason::Closed,
+        },
+        Command::Prepare {
+            generation: 1,
+            descriptor: descriptor(1),
+        },
+        Command::WaitForAdmission {
+            generation: 1,
+            descriptor: descriptor(1),
+        },
+        start(1, 1),
+        complete(1, 1, Completion::Completed),
+        recover(1, 1, CustodyObservation::Unknown {}),
+    ] {
+        strict(&command);
     }
-    strict::<Command>("reopen");
-    for kind in ["pending", "preparing", "waiting_admission", "running"] {
-        strict::<Stage>(kind);
+    for stage in [
+        Stage::Pending {},
+        Stage::Preparing {},
+        Stage::WaitingAdmission {},
+        Stage::Running {},
+    ] {
+        strict(&stage);
     }
-    for kind in ["superseded", "not_run"] {
-        strict::<TerminalReason>(kind);
+    let h = handle(1);
+    for observation in [
+        CustodyObservation::Live { handle: h.clone() },
+        CustodyObservation::Terminal { handle: h.clone() },
+        CustodyObservation::Gone {
+            host: h.host.clone(),
+            boot_id: h.boot_id.clone(),
+            unit: h.unit.clone(),
+        },
+        CustodyObservation::Rebooted {
+            host: h.host,
+            boot_id: h.boot_id,
+        },
+        CustodyObservation::Unknown {},
+    ] {
+        strict(&observation);
     }
-    strict::<CustodyObservation>("unknown");
-    for kind in ["closed", "custody_mismatch", "unknown_custody"] {
-        strict::<TransitionError>(kind);
+    let mut state = scheduled();
+    state.apply(admit(1, 100)).unwrap();
+    state.apply(start(1, 1)).unwrap();
+    strict(&state);
+    strict(state.key());
+    strict(state.latest().unwrap());
+    strict(state.last_occurrence().unwrap());
+    let row = state.running().unwrap();
+    strict(row);
+    strict(&row.admission.descriptor);
+    strict(row.admission.occurrence.as_ref().unwrap());
+    strict(row.attempt.as_ref().unwrap());
+    strict(&row.attempt.as_ref().unwrap().handle);
+    for error in [
+        TransitionError::InvalidField {
+            field: "head".into(),
+        },
+        TransitionError::IncompatibleVersion { version: 999 },
+        TransitionError::CorruptState {
+            invariant: "binding".into(),
+        },
+        TransitionError::Closed {},
+        TransitionError::StaleGeneration {
+            requested: 1,
+            current: Some(2),
+        },
+        TransitionError::ImmutableGeneration { generation: 1 },
+        TransitionError::OccurrenceRetarget { generation: 1 },
+        TransitionError::OccurrenceReplay { generation: 1 },
+        TransitionError::InvalidStage { generation: 1 },
+        TransitionError::AlreadyRunning { generation: 1 },
+        TransitionError::CustodyMismatch {},
+        TransitionError::UnknownCustody {},
+        TransitionError::AttemptSequence { expected: 2 },
+    ] {
+        strict(&error);
     }
 }

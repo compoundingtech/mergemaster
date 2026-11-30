@@ -91,10 +91,13 @@ never lets one PR supersede another PR. Default-branch force pushes replace the
 observed target; commit timestamps do not determine ordering.
 
 A job binds repository ID/name, event stream, BASE/HEAD/tree, policy and input
-digests, launcher identity, generation and attempt number. Admission of the same
-immutable descriptor is idempotent. Keep at most one latest pending generation
-per key, plus any already-running attempt. Superseded attempts remain terminal
-audit records, never successful observations.
+digests, launcher identity, generation and attempt number. Ordinary admission of
+the same immutable descriptor is idempotent. Keep only the latest unstarted
+generation and any already-running generation in the scheduling cell; remove
+terminal and superseded rows. A bounded latest-admission checkpoint preserves
+generation ordering and unchanged-PR coalescing after completion. Execution
+audit and signed observations belong outside the live ledger, never to a
+forever-growing per-key history.
 
 A PR generation is created for a newly observed PR head or an explicit retry,
 not every main advance. It binds the authenticated BASE snapshot it actually
@@ -163,11 +166,14 @@ An operator must supply a real launcher; there is no direct-exec fallback.
 
 Schedules are a real v0.16 `schedule` event, not fabricated pushes. Calendars are
 UTC-only in this release; e.g. Saturday 04:00 UTC with a 5400-second total heavy hold.
-Within each repository/lane, persist `(schedule name, occurrence instant)` as the
-admission identity, using a canonical UTC instant. Restart cannot enqueue it as
-fresh work. Retries retain that identity and increment the attempt. Missed occurrences coalesce to one current
-target, not a backlog. Preparation, execution and drain fit the total hold;
-admission wait has its own bound. Record the occurrence and actual exact main head.
+Within each repository/lane/schedule key, persist the latest admitted canonical
+UTC instant as a watermark. Replayed or older occurrences refuse without
+changing state; restart cannot enqueue them as fresh work. An explicit retry
+retains that occurrence identity. Attempt numbers use a persisted monotonic
+counter, not retained closed-attempt records or a finite lifetime quota. Missed
+occurrences coalesce to one current target, not a backlog. Preparation,
+execution and drain fit the total hold; admission wait has its own bound.
+Record the occurrence and actual exact main head.
 
 ## 5. Three trust domains, attested observations and publication
 

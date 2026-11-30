@@ -3,9 +3,6 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub const MODEL_VERSION: u32 = 1;
-pub const MAX_GENERATIONS: usize = 128;
-pub const MAX_ATTEMPTS: usize = 256;
-pub const MAX_OCCURRENCES: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -93,17 +90,9 @@ pub enum CustodyObservation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Closure {
-    Completion { completion: Completion },
-    Recovery { observation: CustodyObservation },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Attempt {
     pub handle: AttemptHandle,
-    pub closure: Option<Closure>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,26 +102,23 @@ pub enum Stage {
     Preparing {},
     WaitingAdmission {},
     Running {},
-    Terminal { reason: TerminalReason },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum TerminalReason {
-    Superseded {},
-    Closed { reason: CancellationReason },
-    Completed { completion: Completion },
-    NotRun {},
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Generation {
+    pub admission: Admission,
+    pub stage: Stage,
+    pub attempt: Option<Attempt>,
+}
+
+/// Bounded admission checkpoint, not execution history or evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Admission {
     pub number: u64,
     pub descriptor: WorkDescriptor,
     pub occurrence: Option<Occurrence>,
-    pub stage: Stage,
-    pub attempts: Vec<Attempt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,7 +135,12 @@ pub struct WorkState {
     key: WorkKey,
     open: bool,
     generations: Vec<Generation>,
-    occurrences: Vec<OccurrenceAdmission>,
+    // The latest admission lives in its generation until retirement; then it moves here.
+    latest: Option<Admission>,
+    last_occurrence: Option<OccurrenceAdmission>,
+    attempt_counter: u64,
+    // Cancellation disables observed-head coalescing even after an explicit reopen.
+    coalescing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,10 +207,6 @@ pub enum TransitionError {
     CorruptState {
         invariant: String,
     },
-    Capacity {
-        resource: String,
-        limit: usize,
-    },
     Closed {},
     StaleGeneration {
         requested: u64,
@@ -229,6 +216,9 @@ pub enum TransitionError {
         generation: u64,
     },
     OccurrenceRetarget {
+        generation: u64,
+    },
+    OccurrenceReplay {
         generation: u64,
     },
     InvalidStage {
@@ -370,7 +360,10 @@ impl WorkState {
             key,
             open: true,
             generations: Vec::new(),
-            occurrences: Vec::new(),
+            latest: None,
+            last_occurrence: None,
+            attempt_counter: 0,
+            coalescing: false,
         })
     }
     #[must_use]
@@ -386,12 +379,24 @@ impl WorkState {
         &self.generations
     }
     #[must_use]
-    pub fn occurrences(&self) -> &[OccurrenceAdmission] {
-        &self.occurrences
+    pub fn latest(&self) -> Option<&Admission> {
+        self.latest
+            .as_ref()
+            .or_else(|| self.generations.last().map(|g| &g.admission))
+    }
+    #[must_use]
+    pub fn last_occurrence(&self) -> Option<&OccurrenceAdmission> {
+        self.last_occurrence.as_ref()
     }
     #[must_use]
     pub fn desired(&self) -> Option<&Generation> {
-        self.generations.last()
+        if !self.open {
+            return None;
+        }
+        let latest = self.latest()?;
+        self.generations
+            .iter()
+            .find(|g| g.admission.number == latest.number)
     }
     #[must_use]
     pub fn running(&self) -> Option<&Generation> {
@@ -402,14 +407,9 @@ impl WorkState {
     /// Return the next globally unique attempt number within this work key.
     ///
     /// # Errors
-    /// Returns `CorruptState` if the counter cannot advance.
+    /// Returns `CorruptState` if the persisted counter cannot advance.
     pub fn next_attempt(&self) -> Result<u64, TransitionError> {
-        self.generations
-            .iter()
-            .flat_map(|g| &g.attempts)
-            .map(|a| a.handle.attempt)
-            .max()
-            .unwrap_or(0)
+        self.attempt_counter
             .checked_add(1)
             .ok_or_else(|| corrupt("attempt number exhausted"))
     }
@@ -423,7 +423,7 @@ impl WorkState {
             _ => Err(invalid("occurrence.stream")),
         }
     }
-    /// Validate a decoded snapshot, including cross-record ownership bindings.
+    /// Validate a decoded snapshot, including live ownership and checkpoints.
     ///
     /// # Errors
     /// Refuses incompatible schemas, malformed fields and corrupt invariants.
@@ -434,152 +434,119 @@ impl WorkState {
             });
         }
         self.key.validate()?;
-        if self.generations.len() > MAX_GENERATIONS || self.occurrences.len() > MAX_OCCURRENCES {
-            return Err(corrupt("history capacity exceeded"));
+        if self.generations.len() > 2 || (!self.open && self.coalescing) {
+            return Err(corrupt("live state bounds"));
+        }
+        let Some(latest) = self.latest() else {
+            return if self.generations.is_empty()
+                && self.last_occurrence.is_none()
+                && self.attempt_counter == 0
+                && !self.coalescing
+            {
+                Ok(())
+            } else {
+                Err(corrupt("missing admission checkpoint"))
+            };
+        };
+        if latest.number == 0 {
+            return Err(corrupt("zero admission generation"));
+        }
+        latest.descriptor.validate()?;
+        self.validate_occurrence(latest.number, latest.occurrence.as_ref())?;
+        match (&self.key.stream, &self.last_occurrence) {
+            (EventStream::Schedule { .. }, Some(watermark)) => {
+                self.occurrence_valid(&watermark.occurrence)?;
+                if watermark.generation == 0
+                    || watermark.generation > latest.number
+                    || latest.occurrence.as_ref() != Some(&watermark.occurrence)
+                {
+                    return Err(corrupt("latest occurrence checkpoint"));
+                }
+            }
+            (EventStream::Schedule { .. }, None) | (_, Some(_)) => {
+                return Err(corrupt("occurrence watermark stream"));
+            }
+            _ => {}
         }
         let mut previous = 0;
-        let mut running = 0;
-        let mut attempt_count = 0_u64;
-        for (index, generation) in self.generations.iter().enumerate() {
-            if generation.number <= previous {
-                return Err(corrupt("generation order"));
-            }
-            previous = generation.number;
-            generation.descriptor.validate()?;
-            if generation.stage.unstarted() && (!self.open || index + 1 != self.generations.len()) {
-                return Err(corrupt("unstarted work is not current and open"));
-            }
-            let mut active = 0;
-            for (attempt_index, attempt) in generation.attempts.iter().enumerate() {
-                attempt.handle.validate()?;
-                if attempt.handle.attempt != attempt_count + 1
-                    || attempt_count == MAX_ATTEMPTS as u64
-                {
-                    return Err(corrupt("unordered or excessive attempt number"));
-                }
-                attempt_count += 1;
-                if matches!(attempt.closure, Some(Closure::Completion { .. }))
-                    && (attempt_index + 1 != generation.attempts.len()
-                        || !matches!(
-                            generation.stage,
-                            Stage::Terminal {
-                                reason: TerminalReason::Completed { .. }
-                            }
-                        ))
-                {
-                    return Err(corrupt("completion must terminate generation"));
-                }
-                if let Some(Closure::Recovery { observation }) = &attempt.closure
-                    && !recovery_closes(&attempt.handle, observation)?
-                {
-                    return Err(corrupt("live recovery closure"));
-                }
-                if attempt.closure.is_none() {
-                    active += 1;
-                }
-            }
-            if generation.stage == (Stage::Running {}) {
-                running += 1;
-                if active != 1
-                    || generation
-                        .attempts
-                        .last()
-                        .is_none_or(|a| a.closure.is_some())
-                {
-                    return Err(corrupt("running custody"));
-                }
-            } else if active != 0 {
-                return Err(corrupt("inactive generation owns custody"));
-            }
-            if let Stage::Terminal {
-                reason: TerminalReason::Completed { completion },
-            } = &generation.stage
-                && generation.attempts.last().and_then(|a| a.closure.as_ref())
-                    != Some(&Closure::Completion {
-                        completion: *completion,
-                    })
-            {
-                return Err(corrupt("completion binding"));
-            }
-            if matches!(
-                generation.stage,
-                Stage::Terminal {
-                    reason: TerminalReason::NotRun {}
-                }
-            ) && !matches!(
-                generation.attempts.last().and_then(|a| a.closure.as_ref()),
-                Some(Closure::Recovery { .. })
-            ) {
-                return Err(corrupt("not-run recovery binding"));
-            }
-        }
-        if running > 1 {
-            return Err(corrupt("multiple running owners"));
-        }
-        self.validate_occurrence_bindings()
-    }
-    fn validate_occurrence_bindings(&self) -> Result<(), TransitionError> {
+        let mut running = false;
         for generation in &self.generations {
-            match (&self.key.stream, &generation.occurrence) {
-                (EventStream::Schedule { .. }, Some(occurrence)) => {
-                    self.occurrence_valid(occurrence)?;
-                    if !self
-                        .occurrences
-                        .iter()
-                        .any(|a| &a.occurrence == occurrence && a.generation <= generation.number)
-                    {
-                        return Err(corrupt("missing occurrence admission"));
+            let admission = &generation.admission;
+            if admission.number <= previous || admission.number > latest.number {
+                return Err(corrupt("live generation order"));
+            }
+            if self.latest.is_some() && admission.number == latest.number {
+                return Err(corrupt("duplicated admission checkpoint"));
+            }
+            previous = admission.number;
+            admission.descriptor.validate()?;
+            self.validate_occurrence(admission.number, admission.occurrence.as_ref())?;
+            match (&generation.stage, &generation.attempt) {
+                (Stage::Running {}, Some(attempt)) => {
+                    attempt.handle.validate()?;
+                    if running || attempt.handle.attempt != self.attempt_counter {
+                        return Err(corrupt("running custody counter"));
                     }
+                    running = true;
                 }
-                (EventStream::Schedule { .. }, None) | (_, Some(_)) => {
-                    return Err(corrupt("occurrence stream binding"));
-                }
-                _ => {}
-            }
-        }
-        for (index, admission) in self.occurrences.iter().enumerate() {
-            self.occurrence_valid(&admission.occurrence)?;
-            if self.occurrences[..index]
-                .iter()
-                .any(|a| a.occurrence == admission.occurrence)
-            {
-                return Err(corrupt("duplicate occurrence"));
-            }
-            if !self.generations.iter().any(|g| {
-                g.number == admission.generation
-                    && g.occurrence.as_ref() == Some(&admission.occurrence)
-            }) {
-                return Err(corrupt("occurrence generation binding"));
+                (stage, None)
+                    if stage.unstarted() && self.open && admission.number == latest.number => {}
+                _ => return Err(corrupt("live stage custody")),
             }
         }
         Ok(())
     }
-    fn index(&self, generation: u64) -> Result<usize, TransitionError> {
+    fn validate_occurrence(
+        &self,
+        number: u64,
+        occurrence: Option<&Occurrence>,
+    ) -> Result<(), TransitionError> {
+        match (&self.key.stream, occurrence) {
+            (EventStream::Schedule { .. }, Some(occurrence)) => {
+                self.occurrence_valid(occurrence)?;
+                let watermark = self
+                    .last_occurrence
+                    .as_ref()
+                    .ok_or_else(|| corrupt("missing occurrence watermark"))?;
+                let ordered = if occurrence == &watermark.occurrence {
+                    number >= watermark.generation
+                } else {
+                    occurrence.unix_seconds_utc < watermark.occurrence.unix_seconds_utc
+                        && number < watermark.generation
+                };
+                if !ordered {
+                    return Err(corrupt("occurrence generation binding"));
+                }
+                Ok(())
+            }
+            (EventStream::Schedule { .. }, None) | (_, Some(_)) => {
+                Err(corrupt("occurrence stream binding"))
+            }
+            _ => Ok(()),
+        }
+    }
+    fn stale(&self, requested: u64) -> TransitionError {
+        TransitionError::StaleGeneration {
+            requested,
+            current: self.latest().map(|g| g.number),
+        }
+    }
+    fn index(&self, number: u64) -> Result<usize, TransitionError> {
         self.generations
             .iter()
-            .position(|g| g.number == generation)
-            .ok_or(TransitionError::StaleGeneration {
-                requested: generation,
-                current: self.desired().map(|g| g.number),
-            })
+            .position(|g| g.admission.number == number)
+            .ok_or_else(|| self.stale(number))
     }
-    fn current(
-        &self,
-        generation: u64,
-        descriptor: &WorkDescriptor,
-    ) -> Result<usize, TransitionError> {
+    fn current(&self, number: u64, descriptor: &WorkDescriptor) -> Result<usize, TransitionError> {
         if !self.open {
             return Err(TransitionError::Closed {});
         }
-        let index = self.index(generation)?;
-        if index + 1 != self.generations.len() {
-            return Err(TransitionError::StaleGeneration {
-                requested: generation,
-                current: self.desired().map(|g| g.number),
-            });
+        if self.latest().is_none_or(|g| g.number != number) {
+            return Err(self.stale(number));
         }
-        if &self.generations[index].descriptor != descriptor {
-            return Err(TransitionError::ImmutableGeneration { generation });
+        let index = self.index(number)?;
+        if &self.generations[index].admission.descriptor != descriptor {
+            return Err(TransitionError::ImmutableGeneration { generation: number });
         }
         Ok(index)
     }
@@ -596,138 +563,82 @@ impl WorkState {
         }
         if let Some(occurrence) = &occurrence {
             self.occurrence_valid(occurrence)?;
-        }
-        if let Some(old) = self.generations.iter().find(|g| g.number == number) {
-            if old.descriptor == descriptor && old.occurrence == occurrence {
-                return Ok(ApplyOutcome {
-                    changed: false,
-                    generation: Some(number),
+            if !retry
+                && let Some(watermark) = &self.last_occurrence
+                && occurrence.unix_seconds_utc <= watermark.occurrence.unix_seconds_utc
+            {
+                if occurrence == &watermark.occurrence
+                    && self.latest().is_some_and(|a| a.descriptor != descriptor)
+                {
+                    return Err(TransitionError::OccurrenceRetarget {
+                        generation: watermark.generation,
+                    });
+                }
+                return Err(TransitionError::OccurrenceReplay {
+                    generation: watermark.generation,
                 });
             }
-            return Err(TransitionError::ImmutableGeneration { generation: number });
         }
-        if !retry
-            && let Some(occurrence) = &occurrence
-            && let Some(outcome) = self.replayed_occurrence(occurrence, &descriptor)?
-        {
-            return Ok(outcome);
+        if let Some(latest) = self.latest() {
+            if !retry && number == latest.number {
+                if latest.descriptor == descriptor && latest.occurrence == occurrence {
+                    return Ok(ApplyOutcome {
+                        changed: false,
+                        generation: Some(number),
+                    });
+                }
+                return Err(TransitionError::ImmutableGeneration { generation: number });
+            }
+            if number <= latest.number {
+                return Err(self.stale(number));
+            }
         }
         if !self.open {
             return Err(TransitionError::Closed {});
         }
-        if let Some(current) = self.desired() {
-            if number <= current.number {
-                return Err(TransitionError::StaleGeneration {
-                    requested: number,
-                    current: Some(current.number),
-                });
-            }
-            if !retry
-                && current.descriptor == descriptor
-                && current.occurrence == occurrence
-                && !matches!(
-                    current.stage,
-                    Stage::Terminal {
-                        reason: TerminalReason::Closed { .. }
-                    }
-                )
-            {
-                return Ok(ApplyOutcome {
-                    changed: false,
-                    generation: Some(current.number),
-                });
-            }
-            if !retry
-                && matches!(self.key.stream, EventStream::PullRequest { .. })
-                && current.descriptor.head == descriptor.head
-                && !matches!(
-                    current.stage,
-                    Stage::Terminal {
-                        reason: TerminalReason::Closed { .. }
-                    }
-                )
-            {
-                return Ok(ApplyOutcome {
-                    changed: false,
-                    generation: Some(current.number),
-                });
-            }
+        if !retry
+            && self.coalescing
+            && let Some(latest) = self.latest()
+            && ((latest.descriptor == descriptor && latest.occurrence == occurrence)
+                || (matches!(self.key.stream, EventStream::PullRequest { .. })
+                    && latest.descriptor.head == descriptor.head))
+        {
+            return Ok(ApplyOutcome {
+                changed: false,
+                generation: Some(latest.number),
+            });
         }
-        let new_occurrence = occurrence
-            .as_ref()
-            .filter(|o| !self.occurrences.iter().any(|a| &a.occurrence == *o));
-        self.check_admission_capacity(new_occurrence.is_some())?;
-        if let Some(occurrence) = new_occurrence {
-            self.occurrences.push(OccurrenceAdmission {
+        if !retry && let Some(occurrence) = &occurrence {
+            self.last_occurrence = Some(OccurrenceAdmission {
                 occurrence: occurrence.clone(),
                 generation: number,
             });
         }
-        if let Some(old) = self.generations.last_mut()
-            && old.stage.unstarted()
-        {
-            old.stage = Stage::Terminal {
-                reason: TerminalReason::Superseded {},
-            };
-        }
+        self.generations.retain(|g| g.stage == Stage::Running {});
+        self.latest = None;
+        self.coalescing = true;
         self.generations.push(Generation {
-            number,
-            descriptor,
-            occurrence,
+            admission: Admission {
+                number,
+                descriptor,
+                occurrence,
+            },
             stage: Stage::Pending {},
-            attempts: Vec::new(),
+            attempt: None,
         });
         Ok(ApplyOutcome {
             changed: true,
             generation: Some(number),
         })
     }
-    fn check_admission_capacity(&self, new_occurrence: bool) -> Result<(), TransitionError> {
-        if new_occurrence && self.occurrences.len() == MAX_OCCURRENCES {
-            return Err(TransitionError::Capacity {
-                resource: "occurrences".into(),
-                limit: MAX_OCCURRENCES,
-            });
-        }
-        if self.generations.len() == MAX_GENERATIONS {
-            return Err(TransitionError::Capacity {
-                resource: "generations".into(),
-                limit: MAX_GENERATIONS,
-            });
-        }
-        Ok(())
-    }
-    fn replayed_occurrence(
-        &self,
-        occurrence: &Occurrence,
-        descriptor: &WorkDescriptor,
-    ) -> Result<Option<ApplyOutcome>, TransitionError> {
-        let Some(admission) = self
-            .occurrences
-            .iter()
-            .find(|a| &a.occurrence == occurrence)
-        else {
-            return Ok(None);
-        };
-        let original = &self.generations[self.index(admission.generation)?];
-        if &original.descriptor != descriptor {
-            return Err(TransitionError::OccurrenceRetarget {
-                generation: admission.generation,
-            });
-        }
-        Ok(Some(ApplyOutcome {
-            changed: false,
-            generation: Some(admission.generation),
-        }))
-    }
     /// Apply one atomic scheduling command. Refusals never modify any record.
     ///
     /// # Errors
-    /// Returns a typed validation, capacity, lifecycle, ordering or custody
-    /// refusal. Callers must not interpret any outcome as successful evidence.
+    /// Returns a typed validation, lifecycle, ordering or custody refusal.
+    /// No completion or outcome is successful evidence.
     pub fn apply(&mut self, command: Command) -> Result<ApplyOutcome, TransitionError> {
         self.validate()?;
-        let (changed, generation) = match command {
+        match command {
             Command::Observe {
                 generation,
                 descriptor,
@@ -735,90 +646,79 @@ impl WorkState {
                 if matches!(self.key.stream, EventStream::Schedule { .. }) {
                     return Err(invalid("schedule requires occurrence admission"));
                 }
-                return self.admit(generation, descriptor, None, false);
+                self.admit(generation, descriptor, None, false)
             }
             Command::Retry {
                 generation,
                 descriptor,
             } => {
-                descriptor.validate()?;
-                if let Some(old) = self.generations.iter().find(|g| g.number == generation) {
-                    if old.descriptor == descriptor {
-                        return Ok(ApplyOutcome {
-                            changed: false,
-                            generation: Some(generation),
-                        });
-                    }
-                    return Err(TransitionError::ImmutableGeneration { generation });
-                }
-                let current = self
-                    .desired()
-                    .ok_or_else(|| invalid("retry requires desired generation"))?;
-                let occurrence = current.occurrence.clone();
-                return self.admit(generation, descriptor, occurrence, true);
+                let latest = self
+                    .latest()
+                    .ok_or_else(|| invalid("retry requires admission checkpoint"))?;
+                let occurrence = latest.occurrence.clone();
+                self.admit(generation, descriptor, occurrence, true)
             }
             Command::AdmitOccurrence {
                 generation,
                 descriptor,
                 occurrence,
-            } => return self.admit(generation, descriptor, Some(occurrence), false),
+            } => self.admit(generation, descriptor, Some(occurrence), false),
             Command::Reopen {} => {
                 let changed = !self.open;
                 self.open = true;
-                (changed, self.desired().map(|g| g.number))
+                Ok(ApplyOutcome {
+                    changed,
+                    generation: self.latest().map(|g| g.number),
+                })
             }
-            Command::Close { reason } => {
+            Command::Close { reason: _ } => {
                 let changed = self.open;
                 self.open = false;
-                for old in &mut self.generations {
-                    if old.stage.unstarted() {
-                        old.stage = Stage::Terminal {
-                            reason: TerminalReason::Closed { reason },
-                        };
-                    }
+                self.coalescing = false;
+                if self.generations.last().is_some_and(|g| g.stage.unstarted())
+                    && let Some(generation) = self.generations.pop()
+                {
+                    self.latest = Some(generation.admission);
                 }
-                (changed, self.desired().map(|g| g.number))
+                Ok(ApplyOutcome {
+                    changed,
+                    generation: self.latest().map(|g| g.number),
+                })
             }
             Command::Prepare {
-                generation: number,
+                generation,
                 descriptor,
-            } => return self.advance(number, &descriptor, false),
+            } => self.advance(generation, &descriptor, false),
             Command::WaitForAdmission {
-                generation: number,
+                generation,
                 descriptor,
-            } => return self.advance(number, &descriptor, true),
+            } => self.advance(generation, &descriptor, true),
             Command::ClaimStart {
-                generation: number,
+                generation,
                 descriptor,
                 handle,
-            } => return self.claim_start(number, &descriptor, handle),
+            } => self.claim_start(generation, &descriptor, handle),
             Command::Complete {
-                generation: number,
+                generation,
                 handle,
-                completion,
-            } => return self.close_attempt(number, &handle, Closure::Completion { completion }),
+                completion: _,
+            } => self.close_attempt(generation, &handle, false),
             Command::Recover {
-                generation: number,
+                generation,
                 handle,
                 observation,
             } => {
-                if !recovery_closes(&handle, &observation)? {
-                    let (index, attempt) = self.exact_attempt(number, &handle)?;
-                    if self.generations[index].attempts[attempt].closure.is_some() {
-                        return Err(TransitionError::CustodyMismatch {});
-                    }
-                    return Ok(ApplyOutcome {
+                self.exact_attempt(generation, &handle)?;
+                if recovery_closes(&handle, &observation)? {
+                    self.close_attempt(generation, &handle, true)
+                } else {
+                    Ok(ApplyOutcome {
                         changed: false,
-                        generation: Some(number),
-                    });
+                        generation: Some(generation),
+                    })
                 }
-                return self.close_attempt(number, &handle, Closure::Recovery { observation });
             }
-        };
-        Ok(ApplyOutcome {
-            changed,
-            generation,
-        })
+        }
     }
     fn claim_start(
         &mut self,
@@ -828,12 +728,8 @@ impl WorkState {
     ) -> Result<ApplyOutcome, TransitionError> {
         handle.validate()?;
         let index = self.current(number, descriptor)?;
-        if let Some(attempt) = self.generations[index]
-            .attempts
-            .iter()
-            .find(|a| a.handle.attempt == handle.attempt)
-        {
-            if attempt.handle == handle && attempt.closure.is_none() {
+        if let Some(attempt) = &self.generations[index].attempt {
+            if attempt.handle == handle {
                 return Ok(ApplyOutcome {
                     changed: false,
                     generation: Some(number),
@@ -843,7 +739,7 @@ impl WorkState {
         }
         if let Some(running) = self.running() {
             return Err(TransitionError::AlreadyRunning {
-                generation: running.number,
+                generation: running.admission.number,
             });
         }
         if !self.generations[index].stage.unstarted() {
@@ -853,16 +749,8 @@ impl WorkState {
         if handle.attempt != expected {
             return Err(TransitionError::AttemptSequence { expected });
         }
-        if expected > MAX_ATTEMPTS as u64 {
-            return Err(TransitionError::Capacity {
-                resource: "attempts".into(),
-                limit: MAX_ATTEMPTS,
-            });
-        }
-        self.generations[index].attempts.push(Attempt {
-            handle,
-            closure: None,
-        });
+        self.attempt_counter = expected;
+        self.generations[index].attempt = Some(Attempt { handle });
         self.generations[index].stage = Stage::Running {};
         Ok(ApplyOutcome {
             changed: true,
@@ -899,54 +787,33 @@ impl WorkState {
             generation: Some(number),
         })
     }
-    fn exact_attempt(
-        &self,
-        number: u64,
-        handle: &AttemptHandle,
-    ) -> Result<(usize, usize), TransitionError> {
+    fn exact_attempt(&self, number: u64, handle: &AttemptHandle) -> Result<usize, TransitionError> {
         handle.validate()?;
         let index = self.index(number)?;
-        let attempt = self.generations[index]
-            .attempts
-            .iter()
-            .position(|a| &a.handle == handle)
-            .ok_or(TransitionError::CustodyMismatch {})?;
-        Ok((index, attempt))
+        if self.generations[index].stage != (Stage::Running {})
+            || self.generations[index].attempt.as_ref().map(|a| &a.handle) != Some(handle)
+        {
+            return Err(TransitionError::CustodyMismatch {});
+        }
+        Ok(index)
     }
     fn close_attempt(
         &mut self,
         number: u64,
         handle: &AttemptHandle,
-        closure: Closure,
+        recovered: bool,
     ) -> Result<ApplyOutcome, TransitionError> {
-        let (index, attempt) = self.exact_attempt(number, handle)?;
-        if let Some(old) = &self.generations[index].attempts[attempt].closure {
-            if old == &closure {
-                return Ok(ApplyOutcome {
-                    changed: false,
-                    generation: Some(number),
-                });
+        let index = self.exact_attempt(number, handle)?;
+        let current = self.latest().is_some_and(|g| g.number == number);
+        if recovered && self.open && current {
+            self.generations[index].attempt = None;
+            self.generations[index].stage = Stage::Pending {};
+        } else {
+            let retired = self.generations.remove(index);
+            if current {
+                self.latest = Some(retired.admission);
             }
-            return Err(TransitionError::CustodyMismatch {});
         }
-        if self.generations[index].stage != (Stage::Running {}) {
-            return Err(TransitionError::InvalidStage { generation: number });
-        }
-        let stage = match &closure {
-            Closure::Completion { completion } => Stage::Terminal {
-                reason: TerminalReason::Completed {
-                    completion: *completion,
-                },
-            },
-            Closure::Recovery { .. } if self.open && index + 1 == self.generations.len() => {
-                Stage::Pending {}
-            }
-            Closure::Recovery { .. } => Stage::Terminal {
-                reason: TerminalReason::NotRun {},
-            },
-        };
-        self.generations[index].attempts[attempt].closure = Some(closure);
-        self.generations[index].stage = stage;
         Ok(ApplyOutcome {
             changed: true,
             generation: Some(number),
