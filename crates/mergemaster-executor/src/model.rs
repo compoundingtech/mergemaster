@@ -727,9 +727,7 @@ impl WorkState {
     /// refusal. Callers must not interpret any outcome as successful evidence.
     pub fn apply(&mut self, command: Command) -> Result<ApplyOutcome, TransitionError> {
         self.validate()?;
-        let changed;
-        let generation;
-        match command {
+        let (changed, generation) = match command {
             Command::Observe {
                 generation,
                 descriptor,
@@ -765,12 +763,12 @@ impl WorkState {
                 occurrence,
             } => return self.admit(generation, descriptor, Some(occurrence), false),
             Command::Reopen {} => {
-                changed = !self.open;
+                let changed = !self.open;
                 self.open = true;
-                generation = self.desired().map(|g| g.number);
+                (changed, self.desired().map(|g| g.number))
             }
             Command::Close { reason } => {
-                changed = self.open;
+                let changed = self.open;
                 self.open = false;
                 for old in &mut self.generations {
                     if old.stage.unstarted() {
@@ -779,7 +777,7 @@ impl WorkState {
                         };
                     }
                 }
-                generation = self.desired().map(|g| g.number);
+                (changed, self.desired().map(|g| g.number))
             }
             Command::Prepare {
                 generation: number,
@@ -816,7 +814,7 @@ impl WorkState {
                 }
                 return self.close_attempt(number, &handle, Closure::Recovery { observation });
             }
-        }
+        };
         Ok(ApplyOutcome {
             changed,
             generation,

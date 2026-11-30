@@ -573,13 +573,13 @@ impl Oracle {
                 if !self.open {
                     return false;
                 }
-                if let Some(i) = last {
-                    if matches!(
+                if let Some(i) = last
+                    && matches!(
                         self.jobs[i],
                         Status::Pending | Status::Preparing | Status::Waiting
-                    ) {
-                        self.jobs[i] = Status::Superseded;
-                    }
+                    )
+                {
+                    self.jobs[i] = Status::Superseded;
                 }
                 self.jobs.push(Status::Pending);
             }
