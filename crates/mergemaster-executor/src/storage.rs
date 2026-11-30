@@ -158,10 +158,19 @@ pub struct Ledger {
     root: PathBuf,
     directory: File,
     // Never unlink this file: replacing its inode would defeat lifetime exclusion.
-    _lock: File,
+    lock: File,
     uid: u32,
     #[cfg(test)]
     hook: Option<Box<dyn FnMut(Checkpoint) -> io::Result<()>>>,
+}
+
+impl Drop for Ledger {
+    fn drop(&mut self) {
+        // fork/dup aliases can outlive this descriptor; close alone need not
+        // release its open-description lock. Never unlink the shared inode.
+        // Drop cannot return an unlock error; descriptor close is the fallback.
+        let _ = self.lock.unlock();
+    }
 }
 
 impl Ledger {
@@ -239,7 +248,7 @@ impl Ledger {
         let ledger = Self {
             root,
             directory,
-            _lock: lock,
+            lock,
             uid,
             #[cfg(test)]
             hook: None,
@@ -763,6 +772,23 @@ mod tests {
         ));
         drop(ledger);
         assert!(Ledger::open(&root).is_ok());
+    }
+
+    #[test]
+    fn dropped_daemon_unlocks_despite_an_inherited_descriptor_alias() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("ledger");
+        let ledger = Ledger::open(&root).unwrap();
+        // dup/fork aliases share the lock's open file description.
+        let inherited = ledger.lock.try_clone().unwrap();
+        drop(ledger);
+        let reopened = Ledger::open(&root);
+        drop(inherited);
+        assert!(
+            reopened.is_ok(),
+            "old descriptor alias retained the lock: {:?}",
+            reopened.err()
+        );
     }
 
     #[test]
