@@ -1,0 +1,20 @@
+{
+  "recorded_date": "2026-11-30",
+  "transport": "anonymous HTTPS GET",
+  "repository_url": "https://api.github.com/repos/compoundingtech/mergemaster",
+  "repository": {
+    "id": 1435836700,
+    "full_name": "compoundingtech/mergemaster",
+    "default_branch": "main",
+    "private": false
+  },
+  "branch_url": "https://api.github.com/repos/compoundingtech/mergemaster/branches/main",
+  "branch": {
+    "name": "main",
+    "protected": false,
+    "commit": {
+      "sha": "9dbfba45d56aaa2f5abdfe5634e2d53591b77e05",
+      "commit": { "tree": { "sha": "d5ba3ae6625b7e8b7a29ab5010d67ffb4fee770f" } }
+    }
+  }
+}

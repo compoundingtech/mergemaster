@@ -2,10 +2,13 @@
 name = "mergemaster-executor"
 version = "0.1.0"
 edition = "2024"
-description = "Scheduling-only native lane executor ledger"
+description = "Bounded read-only discovery and scheduling for native lanes"
 license = "MIT"
 
 [dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -14,3 +17,7 @@ tempfile = "3"
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "mm-executor"
+path = "src/main.rs"

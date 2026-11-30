@@ -179,8 +179,11 @@
             cargoTestFlags = [ "--package" "mergemaster-executor" ];
             doCheck = true;
             dontCargoUseSystemLibs = true;
-            # Foundation library only: no partially functioning executor binary.
-            installPhase = ''mkdir -p "$out"'';
+            nativeBuildInputs = [ pkgs.makeWrapper ];
+            postInstall = ''
+              wrapProgram "$out/bin/mm-executor" \
+                --set MERGEMASTER_DISCOVERY_CURL ${pkgs.curl}/bin/curl
+            '';
           };
           fmt = pkgs.runCommand "mergemaster-fmt" {
             nativeBuildInputs = [ pkgs.cargo pkgs.rustfmt ];
