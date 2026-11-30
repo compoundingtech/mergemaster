@@ -1,3 +1,15 @@
 [workspace]
-members = ["crates/mergemaster-evidence", "crates/mergemaster-reconciler"]
+members = [
+    "crates/mergemaster-evidence",
+    "crates/mergemaster-executor",
+    "crates/mergemaster-reconciler",
+]
 resolver = "3"
+
+# The executor adopts this policy first; existing crates retain their baseline.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "deny"
+pedantic = "deny"

@@ -170,6 +170,18 @@
           evidence-reconciler = (reconcilerFor system).overrideAttrs (_: {
             doCheck = true;
           });
+          executor-ledger = pkgs.rustPlatform.buildRustPackage {
+            pname = "mergemaster-executor-ledger";
+            version = (builtins.fromTOML (builtins.readFile ./crates/mergemaster-executor/Cargo.toml)).package.version;
+            src = pkgs.lib.cleanSource self;
+            cargoLock.lockFile = ./Cargo.lock;
+            cargoBuildFlags = [ "--package" "mergemaster-executor" ];
+            cargoTestFlags = [ "--package" "mergemaster-executor" ];
+            doCheck = true;
+            dontCargoUseSystemLibs = true;
+            # Foundation library only: no partially functioning executor binary.
+            installPhase = ''mkdir -p "$out"'';
+          };
           fmt = pkgs.runCommand "mergemaster-fmt" {
             nativeBuildInputs = [ pkgs.cargo pkgs.rustfmt ];
             src = pkgs.lib.cleanSource self;

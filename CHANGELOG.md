@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add the native executor's scheduling-only foundation: one private, daemon-locked atomic JSON ledger for immutable generations, coalescing, exact-custody start/recovery, closed-work cancellation, ETags and UTC occurrences. This library and its check do not enable an executor, sign observations or replace CI.
+
 ## [0.15.0] - 2026-11-27
 
 - Add opt-in BASE-owned path-scoped PR lane selection, fail-closed unknown paths, scheduling JSON, and independent signer/verifier selection bindings; non-applicable App contexts require signed exact-head `review-go`, without weakening protected paths, identical-tree push reuse or queue admission. (#460)

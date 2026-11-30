@@ -1,0 +1,11 @@
+//! Single-host scheduling state for the native lane executor.
+//!
+//! This ledger is not policy, custody or signing authority. Protected admission
+//! and an independent signer must authenticate the exact execution bindings;
+//! ledger contents alone can never authorize a launcher or successful evidence.
+//! Discovery, launcher dispatch and publication are separate integration slices.
+
+#![forbid(unsafe_code)]
+
+pub mod model;
+pub mod storage;
