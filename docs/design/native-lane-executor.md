@@ -1,0 +1,268 @@
+# Native lane executor (design)
+
+Proposal against `32a4a1c596904e45de5627a6e8262b81dc5002f1` (v0.15.0).
+Nothing in this document is deployed. Existing CI remains authoritative until
+an operator approves a measured parity report.
+
+## 1. Boundary and existing primitives
+
+Add `mergemaster executor run`, with one active instance per local state directory.
+It discovers enrolled repositories' PR heads and default-branch tips, schedules
+BASE-declared lanes, and publishes exact-target observations. It does not merge,
+approve reviews, or replace a consumer's isolation/admission policy.
+
+Reuse the existing gate's eligibility/input-binding logic, evidence serialization,
+explicit signer protocol, immutable notes publication and reconciler check-run
+publication. Do not call the evidence gate a scheduler: v0.15's reconciler only
+verifies existing observations, and its log watcher only detects stalled logs.
+The legacy shadow queue signer is not an execution implementation to enable:
+it runs consumer code with the host signing key within reach.
+
+The existing `evidence wrap` directly executes literal BASE argv in its caller's
+environment. Its exact-argv check forbids simply prefixing an isolation command.
+v0.16 therefore needs an explicit launcher execution path, not a shell shim or
+caller-supplied successful observation. Preserve direct/manual wrap semantics
+for lanes that have not opted into the executor contract.
+
+## 2. Discovery: bounded conditional polling in v0.16
+
+v0.16 uses polling with ETags; it has no public listener, webhook secret or ingress
+deployment. The existing reconciler already polls on a schedule and has no
+webhook intake. Reuse its GitHub API and App bootstrap helpers, not its workflow
+as a workload executor.
+
+- Discover enrolled repositories' open PR pages and default-branch tips using a
+  read-only identity. Preserve endpoint/page ETags and issue conditional requests;
+  unchanged authenticated responses avoid redundant discovery and rate-budget use.
+- Serialize observations per event stream; stale in-flight responses cannot
+  replace a newer accepted observation. Resolve repository IDs and branch targets
+  from GitHub, not PR-authored configuration or commit timestamps.
+- Bound intervals, requests/pages, retries and backoff; honor Retry-After and
+  rate-limit responses. An incomplete scan is NOT RUN, never an empty green set.
+- Reconciliation also closes unstarted work when a PR closes/merges, its head
+  branch disappears, or its repository/lane is de-enrolled. Record reason `closed`;
+  do not wait for a separate event delivery. Running work follows its custody
+  contract; de-enrolment also removes permission to publish authoritative output.
+
+BASE is an authenticated snapshot of the operator-enrolled default branch, or an
+explicit protected-branch allowlist. A PR targeting any other branch is NOT RUN.
+Record repository ID, base ref and exact SHA in the protected admission domain;
+the executor ledger cannot substitute a different base. Branch snapshots are
+resolved through the read-only identity, not a candidate-provided ref.
+
+Webhooks are deferred as a latency optimization. A future receiver must verify
+HMAC, delivery/repository/installation identity, bound requests, persist dedupe
+before acknowledgement and reconcile out-of-order hints against authoritative
+state. None of that ingress is claimed implemented by v0.16.
+Merge-group/queue streams are out of v0.16 scope; no queue events are fabricated.
+
+## 3. Durable work, coalescing and start ownership
+
+The ledger backend is undecided pending a measured bakeoff: bundled
+SQLite/rusqlite; atomic per-key JSON with a daemon lock; and shared state using
+conditional object-store writes/leases or GitHub refs/check-runs. Compare the
+code for generation supersession, atomic start claims, custody close, ETags and
+schedule occurrences; kill-9 crash safety; dependency cost; and a second host
+for failover versus shared load. Prototype only the operations needed to measure,
+then choose the simplest justified backend before executor implementation.
+See [the storage discussion](https://github.com/compoundingtech/mergemaster/issues/462).
+The scheduling interface must preserve the invariants below across backend choices.
+Any local ledger directory is mode `0700`, owned only by the dedicated executor UID.
+The ledger is scheduling state, never signing, policy or custody authority.
+Protected admission and the signer independently verify authoritative bindings;
+ledger tampering must at worst delay work or produce NOT RUN, never authorize
+a different launcher/base or manufacture successful evidence.
+
+An event stream includes its subject: `pull_request:<number>`, `push:<ref>` or
+`schedule:<name>`. Thus the latest-pending key `(repository ID, lane, event stream)`
+never lets one PR supersede another PR. Default-branch force pushes replace the
+observed target; commit timestamps do not determine ordering.
+
+A job binds repository ID/name, event stream, BASE/HEAD/tree, policy and input
+digests, launcher identity, generation and attempt number. Admission of the same
+immutable descriptor is idempotent. Keep at most one latest pending generation
+per key, plus any already-running attempt. Superseded attempts remain terminal
+audit records, never successful observations.
+
+A PR generation is created for a newly observed PR head or an explicit retry,
+not every main advance. It binds the authenticated BASE snapshot it actually
+runs against. Main moving while pending or running does not enqueue fresh
+generations for all unchanged PRs. The landing gate decides freshness against
+its current base and can rerun only the PR being landed. A protected admission
+record retains the authenticated base snapshot independently of the ledger.
+Heavy-slot estimates count this rule; do not model every push as all-PR fan-out.
+
+States are `pending -> preparing/waiting_admission -> running -> terminal`.
+Preparing and waiting are still supersedable. A launcher process existing is
+not evidence that candidate execution started.
+
+1. Persist the new desired generation and supersede older unstarted work in one
+   transaction; ask its trusted launcher to withdraw pending admission.
+2. After admission, the launcher must claim start through authenticated local
+   control IPC. The daemon atomically compares the desired generation before
+   marking it running. A stale claim releases admission without executing code.
+3. Once start is claimed, the run may finish while a newer generation waits.
+   Never mutate a running checkout to advance its target.
+4. Attempt handles bind host boot ID, system-manager unit name and InvocationID.
+   On restart, inspect that exact incarnation, never PID alone. For an in-flight
+   row without a verified final observation, a changed boot ID or a terminal/gone
+   unit closes the attempt as NOT RUN and permits re-dispatch. Do not leave
+   pre-reboot work blocked forever. A still-live matching invocation is recovered
+   through its launcher. Only genuinely undecidable custody needs an operator
+   command; never kill arbitrary processes or count a missing unit as success.
+
+Enforce operator host, repository and lane in-flight caps. v0.16 uses bounded FIFO
+dispatch; multi-repository fairness is deferred. Resource admission belongs to
+the launcher. Bound subjects, logs and history; capacity refusal is visible.
+Check-runs and evidence retain the exact job subject, never a newer main head.
+Existing verifier-authorized identical-tree reuse remains an explicit reuse
+decision, not a fabricated fresh execution.
+
+## 4. Consumer and operator contracts
+
+The consumer declares a versioned `.mergemaster/executor.json` in accepted BASE:
+launcher ID and literal argv, repository concurrency, and retry/retention bounds.
+Lane applicability stays solely in `.mergemaster/lanes.json`; do not duplicate
+its events or task argv in a second registry. Each opt-in lane adds an execution
+profile/budget and, for scheduled lanes, a named UTC-only calendar.
+Both declarations become shared expected-input bindings.
+
+Operator enrollment independently approves repository ID, allowed launcher
+ID/executable digest/argv and ceilings. A BASE declaration cannot authorize an
+arbitrary executable, expand privilege, or raise operator limits. Launchers are
+installed immutable host programs, never executables loaded from HEAD. Operator
+configuration cannot narrow the lane's required tests without changing policy.
+
+A fixed, versioned JSON launcher protocol carries a read-only request descriptor;
+no shell interpolation or free-form candidate argv becomes executor options.
+The protocol supplies start, inspect and pending-cancel operations and terminal
+receipts. It binds attempt/generation, repository, authenticated BASE ref/SHA,
+HEAD/tree, actual task argv, policy/launcher identity, admission, clean/head
+start/end, boot ID, unit name/InvocationID, exit status and output digest.
+The launcher reports only after candidate termination and resource drain.
+Control IPC is inaccessible to the candidate; peer identity alone is not an
+attestation. The signer independently verifies the execution as specified below.
+
+The launcher owns source staging, isolation, admission, cancellation/drain and
+cleanup. Fetches use trusted transport with hooks/config/redirects constrained;
+credentials are never retained in checkouts. Missing inputs, unavailable launcher,
+expired admission or unknown custody are NOT RUN. A semantic task failure is RED.
+An operator must supply a real launcher; there is no direct-exec fallback.
+
+Schedules are a real v0.16 `schedule` event, not fabricated pushes. Calendars are
+UTC-only in this release; e.g. Saturday 04:00 UTC with a 5400-second total heavy hold.
+Within each repository/lane, persist `(schedule name, occurrence instant)` as the
+admission identity, using a canonical UTC instant. Restart cannot enqueue it as
+fresh work. Retries retain that identity and increment the attempt. Missed occurrences coalesce to one current
+target, not a backlog. Preparation, execution and drain fit the total hold;
+admission wait has its own bound. Record the occurrence and actual exact main head.
+
+## 5. Three trust domains, attested observations and publication
+
+1. The executor is a dedicated system UID with no sudo, no signing key and no
+   agent/interactive processes sharing its UID. Its private ledger only schedules.
+2. The launcher is a root-owned fixed systemd service or a dedicated service UID
+   shared with no agent/interactive process. Operator enrollment controls its
+   immutable executable and system-manager unit definition. Candidate code runs
+   in a different isolated UID/security domain, not the launcher's own process.
+3. The signer/publisher is a separate UID holding the evidence key. Neither the
+   executor nor launcher UID can access it or submit a trusted verdict.
+
+Choose independent system-manager observation for v0.16 attestation, not an
+executor-relayed receipt. The signer queries the system manager itself and binds
+unit name, InvocationID, boot ID, fixed unit/ExecStart identity and ExecMainStatus
+to its protected attempt descriptor. It observes completion and drain, verifies
+the root-protected output/clean-head metadata against exact BASE/HEAD/tree/argv
+and independently re-derives policy/input bindings before signing. Root-owned
+unit construction prevents either service UID creating a substitute success
+unit or replacing the measured launcher. Host root/system manager is the trust
+root. A same-UID non-launcher process cannot mint an attestation by submitting
+matching-looking JSON. An unknown/mismatched invocation is NOT RUN, never success.
+Signer RPC authorization checks kernel peer PID/start identity and system-manager
+unit membership/InvocationID, not just UID. A same-UID process outside the approved
+launcher invocation is refused, even with a matching-looking receipt. Service UIDs
+cannot join or modify the root-managed execution cgroup.
+
+Protected admission, in the signer domain, independently records the enrolled-branch
+BASE snapshot and approved attempt before dispatch. The signer checks receipt ->
+protected attempt -> exact repository/BASE/HEAD/tree, not ledger assertions.
+No generic endpoint
+accepts caller-authored status, producer identity or successful observations.
+This follows `selective-evidence-reuse.md`'s protected-execution boundary without
+enabling that document's separate derivation-rebinding feature.
+
+Separate read-only discovery credentials from scoped publisher credentials.
+Publishing notes/check-runs needs write permissions; discovery must not acquire
+them implicitly. Keys/tokens use service credentials, never CLI argv, repository
+files, candidate environment or candidate-readable credential mounts.
+
+Extend the observation path deliberately: v1 denies unknown fields. Version the
+launcher-backed contract and verifier bindings. Executor lanes reject missing,
+forged or replayed attestations and legacy direct-wrap observations. Do not
+relax BASE argv, tree, workspace or producer checks to fit launcher execution.
+
+Shadow mode is a separate authority domain: distinct `refs/notes/executor-shadow/`
+refs, `executor-shadow/...` check-run names, an explicitly shadow observation
+version/domain and a key absent from production allowed-signers. Ref separation
+alone is insufficient. No v0.15 gate, review-GO evaluator or branch-protection
+context may accept shadow output, even if its Git object is copied to a normal
+notes ref. Shadow mode never emits review GO records or production check names.
+An explicit operator activation configuration/pin change selects the reviewed
+authoritative mode and its supported verifier/issuer contract; no automatic
+promotion, reused shadow pass or running mixed-mode transition is allowed.
+
+Publication is idempotent by immutable attempt identity. A crash after verified
+observation/publication retries publication, not execution. Publish only to the
+enrolled repository and immutable job head. Superseded work is cancelled with
+reason `superseded`; closed work records `closed`; infrastructure gaps are NOT RUN.
+None is success. Reuse reconciler publication primitives with these typed outcomes;
+a publication failure is neither a task failure nor a green result.
+
+## 6. Packaging, release and consumer rollout
+
+Ship an upstream NixOS `nixosModules.executor`, not consumer-local daemons.
+Expose enable/package, enrolled repositories, approved launchers, credential-file
+references, bounded conditional polling, state/log retention and resource ceilings.
+Default disabled; no credentials or launcher are provisioned implicitly.
+Separate hardened control, launcher and signer boundaries. Do not
+hide an admission namespace behind a private temporary directory.
+
+Build through independently reviewable changes: protocol/state invariants;
+authenticated discovery; launcher-backed dispatch/observation/publication; then
+Nix integration and end-to-end acceptance. Do not release a partially functioning
+executor. Preserve Cargo test auto-discovery and existing parity/oracle contracts.
+Coordinate around the open Buck2 foundation and legacy Python-removal work.
+
+Cut v0.16 with signed release artifacts and updated tool/schema compatibility
+checks only after the complete path passes. Consumers then bump the verifier/tool
+pin and enable the upstream module with their reviewed launcher. Old observations
+are not silently upgraded. Existing GitHub CI stays enabled during shadow operation.
+Disabling the executor restores manual operation; it does not disable existing CI.
+
+Measure parity at exact heads against existing CI, including eligibility, selected
+lanes, outcomes, supersession, latency and heavy-slot seconds. Report per-lane
+queue/preparation/run/drain/publication timings and estimate heavy-slot hours/day
+from measured run durations and observed post-coalescing arrival rates. No fixture
+or early-red timing is presented as a successful full-lane cost. Only an explicit
+operator decision after this report permits retiring existing CI.
+
+## 7. Acceptance and review gates
+
+Required tests include ETag304/pagination/rate-limit recovery; independent PR
+streams; admission/start supersession races; unchanged PRs across main advances;
+close/merge/head deletion/de-enrolment through reconciliation; wrong base-branch
+targets; crash at each durable transition; reboot with in-flight attempts and
+redispatch after terminal/gone units; genuinely unknown custody; forged/replayed
+attestations and a same-UID non-launcher submitting a receipt; ledger tampering;
+candidate access to control/key/token paths; wrong BASE/launcher/argv; publication
+retries; UTC schedule occurrence idempotency/catch-up; shadow output rejected by
+every v0.15/production authority even after ref relocation; and one exact-head
+consumer lane through a real isolated launcher with rollback.
+
+Review before implementation: system-manager attestation and signer authentication,
+the measured ledger/dependency choice (including whether multi-machine operation
+is needed now), protected admission and operator enrollment.
+Deferred: webhooks, merge-group/queue discovery, non-UTC calendars and multi-repo
+fairness. Landing follows the exact-head reviewer plus security GO policy in
+`AGENTS.md`, including for this design and policy change. No Fractal restoration,
+executor implementation or CI retirement is authorized by this design alone.
