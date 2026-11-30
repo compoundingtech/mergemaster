@@ -33,7 +33,7 @@ pub struct DiscoveryKey {
     pub resource: String,
 }
 
-/// Opaque HTTP ETag, bounded and free of control characters.
+/// Opaque HTTP `ETag`, bounded and free of control characters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiscoveryCursor {

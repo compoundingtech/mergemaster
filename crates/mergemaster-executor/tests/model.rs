@@ -113,12 +113,12 @@ fn immutable_generation_and_strict_start_cas() {
             descriptor: descriptor(1),
         })
         .unwrap();
-    assert_eq!(state.desired().unwrap().stage, Stage::WaitingAdmission);
+    assert_eq!(state.desired().unwrap().stage, Stage::WaitingAdmission {});
     state.apply(observe(2)).unwrap();
     assert_eq!(
         state.generations()[0].stage,
         Stage::Terminal {
-            reason: TerminalReason::Superseded
+            reason: TerminalReason::Superseded {}
         }
     );
     refusal(&mut state, start(1, 1));
@@ -204,7 +204,7 @@ fn every_close_reason_cancels_unstarted_but_preserves_running_custody() {
                     completion: Completion::Failed,
                 })
                 .unwrap();
-            state.apply(Command::Reopen).unwrap();
+            state.apply(Command::Reopen {}).unwrap();
             state
                 .apply(Command::Observe {
                     generation: 3,
@@ -248,7 +248,7 @@ fn exact_recovery_requeues_with_incremented_attempt_and_retains_closures() {
             observation: observation.clone(),
         };
         state.apply(close.clone()).unwrap();
-        assert_eq!(state.desired().unwrap().stage, Stage::Pending);
+        assert_eq!(state.desired().unwrap().stage, Stage::Pending {});
         assert!(!state.apply(close.clone()).unwrap().changed);
         refusal(&mut state, start(1, 1));
         state.apply(start(1, 2)).unwrap();
@@ -279,7 +279,7 @@ fn unknown_and_mismatched_custody_never_changes_state() {
     let mut other = h.clone();
     other.host = "other.example".into();
     for observation in [
-        CustodyObservation::Unknown,
+        CustodyObservation::Unknown {},
         CustodyObservation::Live {
             handle: other.clone(),
         },
@@ -348,7 +348,7 @@ fn recovery_of_old_or_closed_work_never_replaces_new_pending_work() {
         assert_eq!(
             state.generations()[0].stage,
             Stage::Terminal {
-                reason: TerminalReason::NotRun
+                reason: TerminalReason::NotRun {}
             }
         );
         assert_eq!(state.desired().unwrap().number, 2);
@@ -361,7 +361,7 @@ fn recovery_of_old_or_closed_work_never_replaces_new_pending_work() {
                     },
                 }
             } else {
-                Stage::Pending
+                Stage::Pending {}
             }
         );
     }
@@ -404,7 +404,7 @@ fn schedule_atomic_dedupe_retarget_coalescing_and_retry() {
     assert_eq!(
         state.generations()[0].stage,
         Stage::Terminal {
-            reason: TerminalReason::Superseded
+            reason: TerminalReason::Superseded {}
         }
     );
     state.apply(start(2, 1)).unwrap();
@@ -515,7 +515,7 @@ fn malformed_unknown_and_incompatible_state_is_rejected() {
         }
         let mut decoded: WorkState = serde_json::from_value(value_before).unwrap();
         assert!(decoded.validate().is_err());
-        refusal(&mut decoded, Command::Reopen);
+        refusal(&mut decoded, Command::Reopen {});
     }
     let mut unknown = original;
     unknown
@@ -661,7 +661,7 @@ impl Oracle {
             4 => Command::Close {
                 reason: CancellationReason::Closed,
             },
-            5 => Command::Reopen,
+            5 => Command::Reopen {},
             6 => Command::Complete {
                 generation: self.running.map_or(0, |i| u64::try_from(i).unwrap() + 1),
                 handle: handle(self.attempts.max(1)),
@@ -682,12 +682,12 @@ impl Oracle {
         assert_eq!(self.attempts + 1, state.next_attempt().unwrap());
         for (expected, generation) in self.jobs.iter().zip(state.generations()) {
             let actual = match &generation.stage {
-                Stage::Pending => Status::Pending,
-                Stage::Preparing => Status::Preparing,
-                Stage::WaitingAdmission => Status::Waiting,
-                Stage::Running => Status::Running,
+                Stage::Pending {} => Status::Pending,
+                Stage::Preparing {} => Status::Preparing,
+                Stage::WaitingAdmission {} => Status::Waiting,
+                Stage::Running {} => Status::Running,
                 Stage::Terminal {
-                    reason: TerminalReason::Superseded,
+                    reason: TerminalReason::Superseded {},
                 } => Status::Superseded,
                 Stage::Terminal {
                     reason: TerminalReason::Closed { .. },
@@ -768,7 +768,7 @@ fn push_order_uses_generation_not_commit_hash_or_timestamp() {
     assert_eq!(
         state.generations()[0].stage,
         Stage::Terminal {
-            reason: TerminalReason::Superseded
+            reason: TerminalReason::Superseded {}
         }
     );
 }
@@ -804,4 +804,28 @@ fn generation_capacity_does_not_silently_evict_terminal_history() {
     );
     assert_eq!(state.generations().len(), MAX_GENERATIONS);
     assert!(!state.apply(observe(1)).unwrap().changed);
+}
+
+#[test]
+fn every_empty_tagged_variant_rejects_unknown_fields() {
+    fn strict<T: serde::de::DeserializeOwned>(kind: &str) {
+        let mut value = serde_json::json!({"kind": kind});
+        assert!(serde_json::from_value::<T>(value.clone()).is_ok());
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown".into(), serde_json::json!(true));
+        assert!(serde_json::from_value::<T>(value).is_err());
+    }
+    strict::<Command>("reopen");
+    for kind in ["pending", "preparing", "waiting_admission", "running"] {
+        strict::<Stage>(kind);
+    }
+    for kind in ["superseded", "not_run"] {
+        strict::<TerminalReason>(kind);
+    }
+    strict::<CustodyObservation>("unknown");
+    for kind in ["closed", "custody_mismatch", "unknown_custody"] {
+        strict::<TransitionError>(kind);
+    }
 }
