@@ -6,9 +6,12 @@
 //! In particular, [`model::Completion::Completed`] records scheduling termination
 //! only and MUST NEVER be interpreted as pass evidence. The independent signer
 //! must authenticate execution and its result before any pass can be published.
-//! Discovery, launcher dispatch and publication are separate integration slices.
+//! Discovery is GET-only; launcher dispatch and publication remain separate slices.
 
 #![forbid(unsafe_code)]
 
+pub mod discovery;
+pub mod discovery_http;
+pub mod discovery_policy;
 pub mod model;
 pub mod storage;

@@ -38,6 +38,25 @@ pub struct DiscoveryKey {
 #[serde(deny_unknown_fields)]
 pub struct DiscoveryCursor {
     pub etag: String,
+    /// Legacy ETag-only cursors are read, but never used for conditional requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<CachedResponse>,
+}
+
+/// Snapshot required to interpret a 304 without dropping pagination or subjects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CachedResponse {
+    pub path: String,
+    pub json: String,
+    pub link: Option<String>,
+}
+
+/// Persist before polling so crashes and repeated invocations cannot tight-loop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoveryPoll {
+    pub not_before: u64,
 }
 
 /// Actionable refusal: repair ownership/modes/input, never silently reset state.
@@ -49,6 +68,8 @@ pub enum Refusal {
     MultipleLinks,
     InvalidDiscoveryKey,
     InvalidEtag,
+    InvalidCache,
+    InvalidPoll,
     TooLarge { maximum: usize },
     InvalidRoot,
 }
@@ -151,6 +172,14 @@ struct CursorEnvelope {
     schema: u32,
     key: DiscoveryKey,
     cursor: DiscoveryCursor,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PollEnvelope {
+    schema: u32,
+    key: DiscoveryKey,
+    poll: DiscoveryPoll,
 }
 
 /// Owns a nonblocking exclusive daemon lock for its entire lifetime.
@@ -339,6 +368,43 @@ impl Ledger {
                 schema: SCHEMA,
                 key: key.clone(),
                 cursor,
+            },
+        )
+    }
+
+    /// Read a durable per-repository minimum interval/backoff.
+    ///
+    /// # Errors
+    /// Refuses corrupt or incorrectly bound cells instead of resetting backoff.
+    pub fn poll(&self, key: &DiscoveryKey) -> Result<Option<DiscoveryPoll>, LedgerError> {
+        validate_discovery_key(key).map_err(|reason| refused(&self.root, reason))?;
+        let name = cell_name("poll", key)?;
+        let Some(envelope) = self.load::<PollEnvelope>(&name)? else {
+            return Ok(None);
+        };
+        self.check_schema(&name, envelope.schema)?;
+        if &envelope.key != key {
+            return Err(self.corrupt(&name, Corruption::KeyMismatch));
+        }
+        validate_poll(&envelope.poll)
+            .map_err(|_| self.corrupt(&name, Corruption::InvalidCursor))?;
+        Ok(Some(envelope.poll))
+    }
+
+    /// Persist admission cooldown before any network request.
+    ///
+    /// # Errors
+    /// Same durable publication and indeterminate-commit rules as work cells.
+    pub fn set_poll(&mut self, key: &DiscoveryKey, poll: DiscoveryPoll) -> Result<(), LedgerError> {
+        validate_discovery_key(key).map_err(|reason| refused(&self.root, reason))?;
+        validate_poll(&poll).map_err(|reason| refused(&self.root, reason))?;
+        self.poll(key)?;
+        self.publish(
+            &cell_name("poll", key)?,
+            &PollEnvelope {
+                schema: SCHEMA,
+                key: key.clone(),
+                poll,
             },
         )
     }
@@ -648,7 +714,25 @@ fn validate_cursor(cursor: &DiscoveryCursor) -> Result<(), Refusal> {
         || cursor.etag.len() > MAX_ETAG_BYTES
         || cursor.etag.chars().any(char::is_control)
     {
-        Err(Refusal::InvalidEtag)
+        return Err(Refusal::InvalidEtag);
+    }
+    if let Some(response) = &cursor.response
+        && (response.path.is_empty()
+            || response.path.len() > MAX_RESOURCE_BYTES
+            || response.path.chars().any(char::is_control)
+            || response.json.len() > 1_048_576
+            || response.link.as_ref().is_some_and(|link| {
+                link.len() > MAX_ETAG_BYTES || link.chars().any(char::is_control)
+            }))
+    {
+        return Err(Refusal::InvalidCache);
+    }
+    Ok(())
+}
+
+fn validate_poll(poll: &DiscoveryPoll) -> Result<(), Refusal> {
+    if poll.not_before > 253_402_300_799 {
+        Err(Refusal::InvalidPoll)
     } else {
         Ok(())
     }
@@ -724,7 +808,10 @@ mod tests {
     }
 
     fn etag(value: &str) -> DiscoveryCursor {
-        DiscoveryCursor { etag: value.into() }
+        DiscoveryCursor {
+            etag: value.into(),
+            response: None,
+        }
     }
 
     fn private_write(path: &Path, bytes: &[u8]) {

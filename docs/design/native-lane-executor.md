@@ -27,9 +27,9 @@ for lanes that have not opted into the executor contract.
 ## 2. Discovery: bounded conditional polling in v0.16
 
 v0.16 uses polling with ETags; it has no public listener, webhook secret or ingress
-deployment. The existing reconciler already polls on a schedule and has no
-webhook intake. Reuse its GitHub API and App bootstrap helpers, not its workflow
-as a workload executor.
+deployment. Discovery has a separate GET-only, header-aware capability; the
+reconciler/publisher's write-scoped identity is never its discovery credential.
+The existing reconciler remains an evidence verifier/publisher, not an executor.
 
 - Discover enrolled repositories' open PR pages and default-branch tips using a
   read-only identity. Preserve endpoint/page ETags and issue conditional requests;
@@ -49,6 +49,96 @@ explicit protected-branch allowlist. A PR targeting any other branch is NOT RUN.
 Record repository ID, base ref and exact SHA in the protected admission domain;
 the executor ledger cannot substitute a different base. Branch snapshots are
 resolved through the read-only identity, not a candidate-provided ref.
+
+### Slice 2: one bounded observation pass
+
+`mm-executor discover --enrollment ENROLLMENT.json --state-dir STATE` performs
+one pass and prints a JSON discovery report. It neither executes a task nor
+publishes evidence. `discovery_complete` is not a pass; incomplete observations
+return `not_run` and exit 75, while invalid enrollment/durable-state refusal exits 7. The packaged binary pins curl by Nix store path; a native development
+invocation supplies `--curl` with a trusted absolute executable. It never uses a
+candidate executable or inherited GitHub/curl credentials, proxy or config.
+The service/timer and protected dispatch remain later slices, not implied by
+this command.
+
+The trusted operator enrollment is version 1:
+
+```json
+{
+  "version": 1,
+  "interval_seconds": 120,
+  "max_requests": 60,
+  "max_pages": 20,
+  "repositories": [
+    {
+      "repository_id": 123,
+      "repository": "example/project",
+      "default_branch": "main",
+      "protected_branches": [],
+      "allowed_launchers": ["isolated-v1"],
+      "private": false
+    }
+  ]
+}
+```
+
+Enrollment limits are 16 repositories, 16 alternate protected branches per
+repository, 60–3600 seconds between attempts, 1–256 total requests for a scoped
+App (anonymous configuration above 60 refuses before I/O), and 1–100 PR pages
+per repository. The CLI bounds the whole pass to 1–300 seconds (default
+120), measured monotonically between requests; each subprocess also has a wall
+deadline. Transport bounds headers to 64 KiB and body to 4 MiB. Reconciliation
+accepts at most 1 MiB per JSON snapshot and 8 MiB total, including cached 304
+responses. Reaching a bound is NOT RUN, never an empty successful workload.
+
+Persist the next permitted poll before network I/O; crashes, restarts and
+repeated invocations cannot bypass the interval. Honor both Retry-After forms,
+GitHub rate-limit reset/remaining headers and bounded fallback backoff for
+403/429; do not retry/sleep for rate limits inside the pass. Authenticated 304s can avoid
+GitHub's primary rate cost; anonymous reads still share the 60/hour budget and
+must honor the returned remaining/reset values. A successful response exhausting
+that budget also fences the next request.
+
+The library's credential-source boundary accepts a trusted GitHub App
+installation mint response only for exactly contents:read and
+pull_requests:read (plus GitHub's implicit metadata:read), exactly the enrolled
+repository and a live, bounded expiry. Reject wider permission or repository
+scope. This response must come from the trusted credential source, never HEAD
+or a candidate-supplied JSON file. The CLI currently uses anonymous public
+reads only; it does not mint tokens, read credential files or borrow publisher
+tokens. Private enrollment without a discovery credential is explicit
+`NOT RUN: no discovery credential`. Johannes must provision the separate
+read-only App source when enabling the service in slice 4.
+
+Each protected BASE branch snapshot and both declarations come from GitHub at
+the exact BASE SHA. Its default-branch identity must match operator enrollment;
+alternate allowlisted branches must also report GitHub protection. PR target
+branches outside that set are NOT RUN and lose unstarted work. Branch/commit
+identity is rechecked while resolving HEAD/tree. Retry a moved head once with
+an uncached PR read, rechecking its number, state and BASE as well as HEAD;
+movement on that second observation is per-PR NOT RUN.
+Anonymous public fork heads can be observed; an App-scoped fork head is refused
+before any fork fetch, rather than silently widening the base token.
+
+Each PR resolution has at most six requests within the remaining invocation
+budget. Unsupported branch names, fork redirects/unavailability, moved heads
+and exhausted sub-budgets record NOT RUN for that PR, not the repository.
+Healthy neighbors and push/schedule work still reconcile. A deferred PR gets
+no new descriptor; its already-enrolled state stays unchanged, while removed
+lane/base enrollment still retires it. Closed/head-deleted observations retire
+only that PR's pending work. Known absent PRs use the same local failure boundary.
+
+Commit every planned idempotent work mutation before any corresponding ETag.
+Persist the cached JSON and pagination Link with the validator so a restart's
+304 retains its subjects and continuation. ETag-only legacy cursors are fetched
+unconditionally once; invalid cached data refuses. A failed/incomplete
+repository-level metadata, BASE, policy or pagination scan advances no cursors
+and infers no missing PRs. Once that complete snapshot exists, per-PR refusals
+do not discard other subjects' valid plans or validators.
+Known absent PRs get explicit close/merge observations; closed/head-deleted
+and de-enrolled subjects lose pending work, while running custody survives.
+Deleting a declaration at a verified BASE de-enrolls its pending work and is
+itself NOT RUN, not a green empty configuration.
 
 Webhooks are deferred as a latency optimization. A future receiver must verify
 HMAC, delivery/repository/installation identity, bound requests, persist dedupe
@@ -72,10 +162,11 @@ Protected admission and the signer independently verify authoritative bindings;
 ledger tampering must at worst delay work or produce NOT RUN, never authorize
 a different launcher/base or manufacture successful evidence.
 
-The `mergemaster-executor` library is the first implementation slice, not a
-partially functioning CLI or service. A committed cell replacement must sync
-the new file, atomically rename it within the same private directory, then sync
-that directory before acknowledging success. Creating the state directory must
+The `mergemaster-executor` library owns scheduling state; slice 2 adds only
+the complete one-shot discovery command, not task dispatch or a service.
+A committed cell replacement must sync the new file, atomically rename it within
+the same private directory, then sync that directory before acknowledging success.
+Creating the state directory must
 also sync its existing parent. Only absence means an empty cell; incompatible,
 corrupt, wrongly bound or unreadable records refuse instead.
 
@@ -119,6 +210,8 @@ not evidence that candidate execution started.
 3. Once start is claimed, the run may finish while a newer generation waits.
    Never mutate a running checkout to advance its target.
 4. Attempt handles bind host boot ID, system-manager unit name and InvocationID.
+   The signer's attempt identity binds boot ID, unit and InvocationID, never the
+   ledger's monotonic scheduling counter.
    On restart, inspect that exact incarnation, never PID alone. For an in-flight
    row without a verified final observation, a changed boot ID or a terminal/gone
    unit closes the attempt as NOT RUN and permits re-dispatch. Do not leave
@@ -135,12 +228,43 @@ decision, not a fabricated fresh execution.
 
 ## 4. Consumer and operator contracts
 
-The consumer declares a versioned `.mergemaster/executor.json` in accepted BASE:
-launcher ID and literal argv, repository concurrency, and retry/retention bounds.
-Lane applicability stays solely in `.mergemaster/lanes.json`; do not duplicate
-its events or task argv in a second registry. Each opt-in lane adds an execution
-profile/budget and, for scheduled lanes, a named UTC-only calendar.
-Both declarations become shared expected-input bindings.
+The consumer declares versioned `.mergemaster/executor.json` in accepted BASE.
+In slice 2 its strict shape is:
+
+```json
+{
+  "version": 1,
+  "launcher_identity": "isolated-v1",
+  "lanes": {
+    "quick": { "max_hold_seconds": 600 },
+    "weekly": {
+      "max_hold_seconds": 5400,
+      "schedule": {
+        "name": "weekly",
+        "weekday": 5,
+        "hour": 4,
+        "minute": 0,
+        "timezone": "UTC"
+      }
+    }
+  }
+}
+```
+
+This map opts named BASE lanes into an execution profile; it cannot contain
+events or task argv. Both remain solely in `.mergemaster/lanes.json`. Each
+named lane must exist, use supported events and have nonempty literal argv.
+A schedule event requires exactly its named weekly UTC calendar (weekday
+0=Monday); non-UTC calendars refuse. Default-branch push and schedule targets
+use its actual snapshot; missed occurrences coalesce to the latest due instant.
+The hold declaration is bounded but grants no resource authority: protected
+admission must independently enforce operator ceilings.
+
+Both documents are at most 1 MiB with at most 64 lanes. Discovery binds
+`policy_digest` to SHA-256 of exact BASE lanes.json bytes and `input_digest` to
+SHA-256 of exact executor.json bytes, both `sha256:` prefixed. These are
+scheduling bindings only; protected admission and the signer recompute their
+expected declarations and full execution inputs independently in slice 3.
 
 Operator enrollment independently approves repository ID, allowed launcher
 ID/executable digest/argv and ceilings. A BASE declaration cannot authorize an
