@@ -174,6 +174,13 @@ struct JsonResponse {
     value: Value,
     link: Option<String>,
 }
+enum HeadSnapshot {
+    Deleted,
+    Moved,
+    Ready { head: String, tree: String },
+}
+// A moved fork costs two reads, one fresh PR read, then three resolution reads.
+const MAX_PULL_REQUESTS: usize = 6;
 struct Scan<'a, T> {
     ledger: &'a Ledger,
     client: &'a mut Client<T>,
@@ -184,6 +191,7 @@ struct Scan<'a, T> {
     next_poll: u64,
     started: std::time::Instant,
     request_limit: usize,
+    pull_request_end: Option<usize>,
 }
 impl<T: Transport> Scan<'_, T> {
     fn get(
@@ -192,6 +200,12 @@ impl<T: Transport> Scan<'_, T> {
         slot: &str,
         cache: bool,
     ) -> Result<Option<JsonResponse>, HttpError> {
+        if self
+            .pull_request_end
+            .is_some_and(|end| self.client.requests() >= end)
+        {
+            return Err(refused("PR request sub-budget exhausted; NOT RUN"));
+        }
         if self.client.requests() >= self.request_limit {
             return Err(refused("incomplete scan: operator request bound reached"));
         }
@@ -375,10 +389,10 @@ impl<T: Transport> Scan<'_, T> {
         }
         Err(refused("incomplete PR scan: page bound reached"))
     }
-    fn head(&mut self, pull: &Value, id: u64) -> Result<Option<(String, String)>, HttpError> {
+    fn head(&mut self, pull: &Value, id: u64) -> Result<HeadSnapshot, HttpError> {
         let head = &pull["head"];
         let Some(repository) = head.get("repo").filter(|v| !v.is_null()) else {
-            return Ok(None);
+            return Ok(HeadSnapshot::Deleted);
         };
         let full_name = string(repository, "full_name")?;
         let parts: Vec<_> = full_name.split('/').collect();
@@ -391,6 +405,11 @@ impl<T: Transport> Scan<'_, T> {
         {
             return Err(refused("head repository identity mismatch"));
         }
+        if repo_id != self.repo.repository_id && self.client.repository_scope().is_some() {
+            return Err(refused(
+                "fork head needs its own scoped discovery credential",
+            ));
+        }
         if repo_id != self.repo.repository_id {
             let visible = self
                 .required(
@@ -402,11 +421,6 @@ impl<T: Transport> Scan<'_, T> {
             if number(&visible, "id")? != repo_id || string(&visible, "full_name")? != full_name {
                 return Err(refused("head repository identity mismatch"));
             }
-            if self.client.repository_scope().is_some() {
-                return Err(refused(
-                    "fork head needs its own scoped discovery credential",
-                ));
-            }
         }
         let reference = string(head, "ref")?;
         if !valid_reference(reference) {
@@ -414,7 +428,7 @@ impl<T: Transport> Scan<'_, T> {
         }
         let path = format!("/repos/{full_name}/git/ref/heads/{}", encode(reference));
         let Some(branch) = self.get(&path, &format!("head-ref:{id}"), true)? else {
-            return Ok(None);
+            return Ok(HeadSnapshot::Deleted);
         };
         if string(&branch.value, "ref")? != format!("refs/heads/{reference}")
             || string(&branch.value["object"], "type")? != "commit"
@@ -424,9 +438,7 @@ impl<T: Transport> Scan<'_, T> {
         let observed = sha(string(&branch.value["object"], "sha")?)?;
         let expected = sha(string(head, "sha")?)?;
         if observed != expected {
-            return Err(refused(
-                "PR head moved during discovery; retry a fresh scan",
-            ));
+            return Ok(HeadSnapshot::Moved);
         }
         let commit = self
             .required(
@@ -438,10 +450,10 @@ impl<T: Transport> Scan<'_, T> {
         if sha(string(&commit, "sha")?)? != expected {
             return Err(refused("head commit identity mismatch"));
         }
-        Ok(Some((
-            expected.into(),
-            sha(string(&commit["tree"], "sha")?)?.into(),
-        )))
+        Ok(HeadSnapshot::Ready {
+            head: expected.into(),
+            tree: sha(string(&commit["tree"], "sha")?)?.into(),
+        })
     }
 }
 fn has_next(link: Option<&str>, repo: &Repository, page: usize) -> Result<bool, HttpError> {
@@ -506,6 +518,7 @@ struct Planned {
     ready: BTreeMap<WorkKey, Ready>,
     close: BTreeMap<WorkKey, CancellationReason>,
     not_run: Vec<NotRun>,
+    deferred: BTreeSet<u64>,
 }
 fn descriptor(
     repo: &Repository,
@@ -575,54 +588,140 @@ fn bases<T: Transport>(scan: &mut Scan<'_, T>) -> Result<BTreeMap<String, Base>,
     Ok(bases)
 }
 
+fn defer_pull<T: Transport>(
+    scan: &mut Scan<'_, T>,
+    result: &mut Planned,
+    id: u64,
+    error: HttpError,
+) {
+    let HttpError::NotRun { reason, retry_at } = error;
+    scan.next_poll = scan.next_poll.max(retry_at.unwrap_or(0));
+    result.deferred.insert(id);
+    result.not_run.push(NotRun {
+        repository_id: scan.repo.repository_id,
+        pull_request: Some(id),
+        reason,
+    });
+}
+
 fn observe_pulls<T: Transport>(
     scan: &mut Scan<'_, T>,
     bases: &BTreeMap<String, Base>,
     pulls: &BTreeMap<u64, Value>,
     known: &[WorkKey],
     result: &mut Planned,
+) {
+    for (id, pull) in pulls {
+        scan.pull_request_end = Some(
+            scan.client
+                .requests()
+                .saturating_add(MAX_PULL_REQUESTS)
+                .min(scan.request_limit),
+        );
+        let observed = observe_pull(scan, bases, pull, *id, known, result, true);
+        scan.pull_request_end = None;
+        if let Err(error) = observed {
+            defer_pull(scan, result, *id, error);
+        }
+    }
+}
+
+fn close_pull_keys(known: &[WorkKey], id: u64, reason: CancellationReason, result: &mut Planned) {
+    for key in known
+        .iter()
+        .filter(|k| matches!(k.stream, EventStream::PullRequest {number} if number == id))
+    {
+        result.close.insert(key.clone(), reason);
+    }
+}
+
+fn observe_pull<T: Transport>(
+    scan: &mut Scan<'_, T>,
+    bases: &BTreeMap<String, Base>,
+    pull: &Value,
+    id: u64,
+    known: &[WorkKey],
+    result: &mut Planned,
+    retry_moved: bool,
 ) -> Result<(), HttpError> {
     let repo = scan.repo;
-    for (id, pull) in pulls {
-        if string(pull, "state")? != "open" {
-            return Err(refused("inconsistent open PR snapshot"));
+    if number(pull, "number")? != id {
+        return Err(refused("PR identity mismatch"));
+    }
+    let state = string(pull, "state")?;
+    if state == "closed" {
+        close_pull_keys(known, id, closed_reason(pull), result);
+        result.not_run.push(NotRun {
+            repository_id: repo.repository_id,
+            pull_request: Some(id),
+            reason: "PR closed during discovery; pending work retired".into(),
+        });
+        return Ok(());
+    }
+    if state != "open" {
+        return Err(refused("malformed PR state"));
+    }
+    if number(&pull["base"]["repo"], "id")? != repo.repository_id {
+        return Err(refused("PR BASE repository mismatch"));
+    }
+    let reference = string(&pull["base"], "ref")?;
+    let Some(base) = bases.get(reference) else {
+        result.not_run.push(NotRun {
+            repository_id: repo.repository_id,
+            pull_request: Some(id),
+            reason: "PR targets a non-enrolled BASE; NOT RUN".into(),
+        });
+        close_pull_keys(known, id, CancellationReason::DeEnrolled, result);
+        return Ok(());
+    };
+    if !base
+        .lanes
+        .iter()
+        .any(|l| l.events.iter().any(|e| e == "pull_request"))
+    {
+        return Ok(());
+    }
+    let head = scan.head(pull, id)?;
+    if matches!(head, HeadSnapshot::Moved) {
+        if !retry_moved {
+            return Err(refused(
+                "PR head moved again after one fresh PR read; NOT RUN",
+            ));
         }
-        if number(&pull["base"]["repo"], "id")? != repo.repository_id {
-            return Err(refused("PR BASE repository mismatch"));
-        }
-        let reference = string(&pull["base"], "ref")?;
-        let Some(base) = bases.get(reference) else {
-            result.not_run.push(NotRun {
-                repository_id: repo.repository_id,
-                pull_request: Some(*id),
-                reason: "PR targets a non-enrolled BASE; NOT RUN".into(),
-            });
-            for key in known
-                .iter()
-                .filter(|k| matches!(k.stream, EventStream::PullRequest {number} if number == *id))
-            {
-                result
-                    .close
-                    .insert(key.clone(), CancellationReason::DeEnrolled);
-            }
-            continue;
+        let fresh = scan
+            .required(
+                &format!("/repos/{}/pulls/{id}", repo.repository),
+                &format!("pull:{id}"),
+                false,
+            )?
+            .value;
+        // Recheck identity, state and BASE too: a retarget is not a head-only update.
+        return observe_pull(scan, bases, &fresh, id, known, result, false);
+    }
+    plan_pull_head(repo, reference, base, id, &head, result);
+    Ok(())
+}
+
+fn plan_pull_head(
+    repo: &Repository,
+    reference: &str,
+    base: &Base,
+    id: u64,
+    head: &HeadSnapshot,
+    result: &mut Planned,
+) {
+    for lane in base
+        .lanes
+        .iter()
+        .filter(|l| l.events.iter().any(|e| e == "pull_request"))
+    {
+        let key = WorkKey {
+            repository_id: repo.repository_id,
+            lane: lane.name.clone(),
+            stream: EventStream::PullRequest { number: id },
         };
-        let applicable: Vec<_> = base
-            .lanes
-            .iter()
-            .filter(|l| l.events.iter().any(|e| e == "pull_request"))
-            .collect();
-        if applicable.is_empty() {
-            continue;
-        }
-        let head = scan.head(pull, *id)?;
-        for lane in applicable {
-            let key = WorkKey {
-                repository_id: repo.repository_id,
-                lane: lane.name.clone(),
-                stream: EventStream::PullRequest { number: *id },
-            };
-            if let Some((head, tree)) = &head {
+        match head {
+            HeadSnapshot::Ready { head, tree } => {
                 result.ready.insert(
                     key,
                     Ready {
@@ -630,12 +729,60 @@ fn observe_pulls<T: Transport>(
                         occurrence: None,
                     },
                 );
-            } else {
+            }
+            HeadSnapshot::Deleted => {
                 result.close.insert(key, CancellationReason::HeadDeleted);
             }
+            HeadSnapshot::Moved => unreachable!("movement handled before admitting work"),
         }
     }
-    Ok(())
+}
+
+fn closed_reason(value: &Value) -> CancellationReason {
+    if value.get("merged").and_then(Value::as_bool) == Some(true)
+        || value.get("merged_at").is_some_and(|v| !v.is_null())
+    {
+        CancellationReason::Merged
+    } else {
+        CancellationReason::Closed
+    }
+}
+
+fn enrolled_pull<T>(
+    scan: &Scan<'_, T>,
+    bases: &BTreeMap<String, Base>,
+    key: &WorkKey,
+) -> Result<bool, HttpError> {
+    let state = scan
+        .ledger
+        .read(key)
+        .map_err(|_| refused("ledger subject unavailable"))?;
+    Ok(state.is_open()
+        && state
+            .latest()
+            .and_then(|a| bases.get(&a.descriptor.base_ref))
+            .is_some_and(|b| {
+                b.lanes
+                    .iter()
+                    .any(|l| l.name == key.lane && l.events.iter().any(|e| e == "pull_request"))
+            }))
+}
+
+fn closed_pull<T: Transport>(
+    scan: &mut Scan<'_, T>,
+    id: u64,
+) -> Result<CancellationReason, HttpError> {
+    let value = scan
+        .required(
+            &format!("/repos/{}/pulls/{id}", scan.repo.repository),
+            &format!("pull:{id}"),
+            true,
+        )?
+        .value;
+    if number(&value, "number")? != id || string(&value, "state")? != "closed" {
+        return Err(refused("PR changed during reconciliation; NOT RUN"));
+    }
+    Ok(closed_reason(&value))
 }
 
 fn retire_absent<T: Transport>(
@@ -650,50 +797,26 @@ fn retire_absent<T: Transport>(
         let EventStream::PullRequest { number: id } = key.stream else {
             continue;
         };
-        if pulls.contains_key(&id) {
-            continue;
-        }
-        let state = scan
-            .ledger
-            .read(key)
-            .map_err(|_| refused("ledger subject unavailable"))?;
-        if !state.is_open() {
-            continue;
-        }
-        let enrolled = state
-            .latest()
-            .and_then(|a| bases.get(&a.descriptor.base_ref))
-            .is_some_and(|b| {
-                b.lanes
-                    .iter()
-                    .any(|l| l.name == key.lane && l.events.iter().any(|e| e == "pull_request"))
-            });
-        if enrolled {
+        if !pulls.contains_key(&id) && enrolled_pull(scan, bases, key)? {
             missing.entry(id).or_default().push(key);
         }
     }
     for (id, keys) in missing {
-        let value = scan
-            .required(
-                &format!("/repos/{}/pulls/{id}", scan.repo.repository),
-                &format!("pull:{id}"),
-                true,
-            )?
-            .value;
-        if number(&value, "number")? != id || string(&value, "state")? != "closed" {
-            return Err(refused(
-                "PR changed during reconciliation; retry a fresh scan",
-            ));
-        }
-        let reason = if value.get("merged").and_then(Value::as_bool) == Some(true)
-            || value.get("merged_at").is_some_and(|v| !v.is_null())
-        {
-            CancellationReason::Merged
-        } else {
-            CancellationReason::Closed
-        };
-        for key in keys {
-            result.close.insert(key.clone(), reason);
+        scan.pull_request_end = Some(
+            scan.client
+                .requests()
+                .saturating_add(MAX_PULL_REQUESTS)
+                .min(scan.request_limit),
+        );
+        let observed = closed_pull(scan, id);
+        scan.pull_request_end = None;
+        match observed {
+            Ok(reason) => {
+                for key in keys {
+                    result.close.insert(key.clone(), reason);
+                }
+            }
+            Err(error) => defer_pull(scan, result, id, error),
         }
     }
     Ok(())
@@ -765,6 +888,7 @@ fn plan<T: Transport>(
         ready: BTreeMap::new(),
         close: BTreeMap::new(),
         not_run: Vec::new(),
+        deferred: BTreeSet::new(),
     };
     for (reference, base) in &bases {
         if !base.configured {
@@ -787,7 +911,7 @@ fn plan<T: Transport>(
     } else {
         BTreeMap::new()
     };
-    observe_pulls(scan, &bases, &pulls, known, &mut result)?;
+    observe_pulls(scan, &bases, &pulls, known, &mut result);
     retire_absent(scan, &bases, &pulls, known, &mut result)?;
     observe_tip(
         scan,
@@ -797,6 +921,12 @@ fn plan<T: Transport>(
         &mut result,
     )?;
     for key in known {
+        if let EventStream::PullRequest { number } = key.stream
+            && result.deferred.contains(&number)
+            && enrolled_pull(scan, &bases, key)?
+        {
+            continue;
+        }
         if !result.ready.contains_key(key) && !result.close.contains_key(key) {
             result
                 .close
@@ -922,6 +1052,7 @@ fn poll_repository<T: Transport>(
         next_poll,
         started: std::time::Instant::now(),
         request_limit: enrollment.max_requests,
+        pull_request_end: None,
     };
     match plan(&mut scan, enrollment.max_pages, known) {
         Ok(planned) => {
@@ -971,6 +1102,11 @@ pub fn poll<T: Transport>(
     now: u64,
 ) -> Result<Report, Error> {
     enrollment.validate()?;
+    if client.repository_scope().is_none() && enrollment.max_requests > 60 {
+        return Err(Error::Configuration(
+            "scan exceeds anonymous budget: max_requests must be at most 60; use a separate read-only discovery App for more",
+        ));
+    }
     let mut report = Report {
         status: Status::DiscoveryComplete,
         requests: 0,

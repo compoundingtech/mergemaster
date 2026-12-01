@@ -67,7 +67,7 @@ The trusted operator enrollment is version 1:
 {
   "version": 1,
   "interval_seconds": 120,
-  "max_requests": 64,
+  "max_requests": 60,
   "max_pages": 20,
   "repositories": [
     {
@@ -83,8 +83,9 @@ The trusted operator enrollment is version 1:
 ```
 
 Enrollment limits are 16 repositories, 16 alternate protected branches per
-repository, 60–3600 seconds between attempts, 1–256 total requests and 1–100 PR
-pages per repository. The CLI bounds the whole pass to 1–300 seconds (default
+repository, 60–3600 seconds between attempts, 1–256 total requests for a scoped
+App (anonymous configuration above 60 refuses before I/O), and 1–100 PR pages
+per repository. The CLI bounds the whole pass to 1–300 seconds (default
 120), measured monotonically between requests; each subprocess also has a wall
 deadline. Transport bounds headers to 64 KiB and body to 4 MiB. Reconciliation
 accepts at most 1 MiB per JSON snapshot and 8 MiB total, including cached 304
@@ -93,7 +94,7 @@ responses. Reaching a bound is NOT RUN, never an empty successful workload.
 Persist the next permitted poll before network I/O; crashes, restarts and
 repeated invocations cannot bypass the interval. Honor both Retry-After forms,
 GitHub rate-limit reset/remaining headers and bounded fallback backoff for
-403/429; do not retry/sleep inside the pass. Authenticated 304s can avoid
+403/429; do not retry/sleep for rate limits inside the pass. Authenticated 304s can avoid
 GitHub's primary rate cost; anonymous reads still share the 60/hour budget and
 must honor the returned remaining/reset values. A successful response exhausting
 that budget also fences the next request.
@@ -113,15 +114,27 @@ Each protected BASE branch snapshot and both declarations come from GitHub at
 the exact BASE SHA. Its default-branch identity must match operator enrollment;
 alternate allowlisted branches must also report GitHub protection. PR target
 branches outside that set are NOT RUN and lose unstarted work. Branch/commit
-identity is rechecked while resolving HEAD/tree; a moving snapshot is NOT RUN.
-Anonymous public fork heads can be observed; an App-scoped fork head requires
-its own discovery credential rather than silently widening the base token.
+identity is rechecked while resolving HEAD/tree. Retry a moved head once with
+an uncached PR read, rechecking its number, state and BASE as well as HEAD;
+movement on that second observation is per-PR NOT RUN.
+Anonymous public fork heads can be observed; an App-scoped fork head is refused
+before any fork fetch, rather than silently widening the base token.
+
+Each PR resolution has at most six requests within the remaining invocation
+budget. Unsupported branch names, fork redirects/unavailability, moved heads
+and exhausted sub-budgets record NOT RUN for that PR, not the repository.
+Healthy neighbors and push/schedule work still reconcile. A deferred PR gets
+no new descriptor; its already-enrolled state stays unchanged, while removed
+lane/base enrollment still retires it. Closed/head-deleted observations retire
+only that PR's pending work. Known absent PRs use the same local failure boundary.
 
 Commit every planned idempotent work mutation before any corresponding ETag.
 Persist the cached JSON and pagination Link with the validator so a restart's
 304 retains its subjects and continuation. ETag-only legacy cursors are fetched
-unconditionally once; invalid cached data refuses. A failed/incomplete scan
-does not advance cursors or infer missing PRs from an incomplete page set.
+unconditionally once; invalid cached data refuses. A failed/incomplete
+repository-level metadata, BASE, policy or pagination scan advances no cursors
+and infers no missing PRs. Once that complete snapshot exists, per-PR refusals
+do not discard other subjects' valid plans or validators.
 Known absent PRs get explicit close/merge observations; closed/head-deleted
 and de-enrolled subjects lose pending work, while running custody survives.
 Deleting a declaration at a verified BASE de-enrolls its pending work and is

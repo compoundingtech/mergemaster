@@ -24,7 +24,7 @@ fn enrollment() -> Enrollment {
             private: false,
         }],
         interval_seconds: 60,
-        max_requests: 64,
+        max_requests: 60,
         max_pages: 4,
     }
 }
@@ -58,6 +58,7 @@ struct Recorded {
     responses: BTreeMap<String, Response>,
     calls: Vec<(String, Option<String>)>,
     conditional: bool,
+    scope: Option<u64>,
 }
 impl Transport for Recorded {
     fn get(
@@ -85,6 +86,9 @@ impl Transport for Recorded {
             headers: source.headers.clone(),
             body: source.body.clone(),
         })
+    }
+    fn repository_scope(&self) -> Option<u64> {
+        self.scope
     }
 }
 impl Recorded {
@@ -116,6 +120,7 @@ impl Recorded {
             responses,
             calls: vec![],
             conditional: false,
+            scope: None,
         }
     }
     fn pull(id: u64) -> Value {
@@ -364,8 +369,8 @@ fn durable_backoff_and_private_anonymous_refusal_make_no_extra_requests() {
     assert!(transport.calls.is_empty());
 }
 #[test]
-fn request_bound_missing_policy_and_moving_head_fail_closed() {
-    for case in ["budget", "missing_policy", "moved_head", "wrong_id"] {
+fn repository_failures_and_request_bound_fail_closed() {
+    for case in ["budget", "missing_policy", "wrong_id"] {
         let temp = tempfile::tempdir().unwrap();
         let mut ledger = Ledger::open(temp.path().join("state")).unwrap();
         let mut config = enrollment();
@@ -381,9 +386,6 @@ fn request_bound_missing_policy_and_moving_head_fail_closed() {
                     ))
                     .unwrap()
                     .status = 404;
-            }
-            "moved_head" => {
-                transport.responses.insert(format!("/repos/{NAME}/git/ref/heads/topic"),response(&json!({"ref":"refs/heads/topic","object":{"type":"commit","sha":"e".repeat(40)}})));
             }
             "wrong_id" => {
                 transport.responses.insert(
@@ -536,4 +538,271 @@ fn legacy_queue_lanes_do_not_opt_into_native_discovery() {
         )
         .is_err()
     );
+}
+
+fn moving_fork(fresh_head: &str) -> Recorded {
+    let mut transport = Recorded::new();
+    let mut pull = Recorded::pull(7);
+    pull["head"]["repo"] = json!({"id":77,"full_name":"example/fork"});
+    transport
+        .responses
+        .insert(page(1), response(&json!([pull, Recorded::pull(8)])));
+    let mut fresh = pull;
+    fresh["head"]["sha"] = json!(fresh_head);
+    transport
+        .responses
+        .insert(format!("/repos/{NAME}/pulls/7"), response(&fresh));
+    transport.responses.insert(
+        "/repos/example/fork".into(),
+        response(&json!({"id":77,"full_name":"example/fork","private":false})),
+    );
+    transport.responses.insert(
+        "/repos/example/fork/git/ref/heads/topic".into(),
+        response(
+            &json!({"ref":"refs/heads/topic","object":{"type":"commit","sha":"e".repeat(40)}}),
+        ),
+    );
+    transport.responses.insert(
+        format!("/repos/example/fork/git/commits/{}", "e".repeat(40)),
+        response(&json!({"sha":"e".repeat(40),"tree":{"sha":"f".repeat(40)}})),
+    );
+    transport
+}
+
+#[test]
+fn odd_branch_refusals_do_not_block_or_close_healthy_subjects() {
+    for reference in ["topic+extra", "topic@extra", "topic-é"] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ledger = Ledger::open(temp.path().join("state")).unwrap();
+        scan(&mut ledger, &enrollment(), Recorded::new(), NOW);
+        let mut transport = Recorded::new();
+        let mut odd = Recorded::pull(7);
+        odd["head"]["ref"] = json!(reference);
+        transport
+            .responses
+            .insert(page(1), response(&json!([odd, Recorded::pull(8)])));
+        let (report, _) = scan(&mut ledger, &enrollment(), transport, NOW + 61);
+        assert_eq!(report.status, Status::NotRun);
+        assert_eq!(report.repositories_scanned, 1);
+        assert_eq!(report.not_run.len(), 1);
+        assert_eq!(report.not_run[0].pull_request, Some(7));
+        assert!(ledger.read(&key(7)).unwrap().is_open());
+        assert!(ledger.read(&key(8)).unwrap().desired().is_some());
+    }
+}
+
+#[test]
+fn moving_fork_retries_one_fresh_pr_without_starving_healthy_neighbor() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut ledger = Ledger::open(temp.path().join("state")).unwrap();
+    let (report, transport) = scan(
+        &mut ledger,
+        &enrollment(),
+        moving_fork(&"e".repeat(40)),
+        NOW,
+    );
+    assert_eq!(report.status, Status::DiscoveryComplete);
+    assert_eq!(report.requests, 13);
+    assert_eq!(
+        transport
+            .calls
+            .iter()
+            .filter(|(p, _)| p == &format!("/repos/{NAME}/pulls/7"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        ledger
+            .read(&key(7))
+            .unwrap()
+            .desired()
+            .unwrap()
+            .admission
+            .descriptor
+            .head,
+        "e".repeat(40)
+    );
+    assert!(ledger.read(&key(8)).unwrap().desired().is_some());
+}
+
+#[test]
+fn repeatedly_moving_fork_is_local_not_run_after_one_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut ledger = Ledger::open(temp.path().join("state")).unwrap();
+    let (report, transport) = scan(
+        &mut ledger,
+        &enrollment(),
+        moving_fork(&"d".repeat(40)),
+        NOW,
+    );
+    assert_eq!(report.repositories_scanned, 1);
+    assert_eq!(report.not_run.len(), 1);
+    assert_eq!(report.not_run[0].pull_request, Some(7));
+    assert!(report.not_run[0].reason.contains("moved again"));
+    assert_eq!(
+        transport
+            .calls
+            .iter()
+            .filter(|(p, _)| p == &format!("/repos/{NAME}/pulls/7"))
+            .count(),
+        1
+    );
+    assert!(!ledger.work_keys().unwrap().contains(&key(7)));
+    assert!(ledger.read(&key(8)).unwrap().desired().is_some());
+}
+
+#[test]
+fn scoped_forks_are_refused_before_any_fork_fetch() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut ledger = Ledger::open(temp.path().join("state")).unwrap();
+    let mut transport = moving_fork(&"e".repeat(40));
+    transport.scope = Some(ID);
+    let (report, transport) = scan(&mut ledger, &enrollment(), transport, NOW);
+    assert_eq!(report.not_run.len(), 1);
+    assert_eq!(report.not_run[0].pull_request, Some(7));
+    assert!(
+        !transport
+            .calls
+            .iter()
+            .any(|(p, _)| p.starts_with("/repos/example/fork"))
+    );
+    assert!(ledger.read(&key(8)).unwrap().desired().is_some());
+}
+
+#[test]
+fn renamed_or_unavailable_fork_does_not_abort_repository() {
+    for status in [301, 404] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ledger = Ledger::open(temp.path().join("state")).unwrap();
+        let mut transport = moving_fork(&"e".repeat(40));
+        transport
+            .responses
+            .get_mut("/repos/example/fork")
+            .unwrap()
+            .status = status;
+        let (report, _) = scan(&mut ledger, &enrollment(), transport, NOW);
+        assert_eq!(report.not_run.len(), 1);
+        assert_eq!(report.not_run[0].pull_request, Some(7));
+        assert_eq!(report.repositories_scanned, 1);
+        assert!(ledger.read(&key(8)).unwrap().desired().is_some());
+    }
+}
+
+#[test]
+fn request_exhaustion_defers_only_excess_prs_and_keeps_repository_plan() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut ledger = Ledger::open(temp.path().join("state")).unwrap();
+    let mut config = enrollment();
+    config.max_requests = 7;
+    let (report, transport) = scan(&mut ledger, &config, Recorded::new(), NOW);
+    assert_eq!(report.requests, 7);
+    assert_eq!(transport.calls.len(), 7);
+    assert_eq!(report.repositories_scanned, 1);
+    assert_eq!(report.not_run.len(), 1);
+    assert_eq!(report.not_run[0].pull_request, Some(8));
+    assert!(report.not_run[0].reason.contains("sub-budget"));
+    assert!(ledger.read(&key(7)).unwrap().desired().is_some());
+    assert_eq!(ledger.work_keys().unwrap().len(), 3);
+}
+
+#[test]
+fn unavailable_closed_pr_does_not_prevent_other_pr_retirement() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut ledger = Ledger::open(temp.path().join("state")).unwrap();
+    scan(&mut ledger, &enrollment(), Recorded::new(), NOW);
+    let mut transport = Recorded::new();
+    transport.closed(false);
+    transport
+        .responses
+        .get_mut(&format!("/repos/{NAME}/pulls/7"))
+        .unwrap()
+        .status = 301;
+    let (report, _) = scan(&mut ledger, &enrollment(), transport, NOW + 61);
+    assert_eq!(report.not_run.len(), 1);
+    assert_eq!(report.not_run[0].pull_request, Some(7));
+    assert!(ledger.read(&key(7)).unwrap().is_open());
+    assert!(!ledger.read(&key(8)).unwrap().is_open());
+}
+
+#[test]
+fn anonymous_configuration_above_hourly_budget_refuses_without_requests() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut ledger = Ledger::open(temp.path().join("state")).unwrap();
+    let mut config = enrollment();
+    config.max_requests = 61;
+    let mut client = Client::new(Recorded::default(), 61, NOW + 120);
+    let error = discovery::poll(&mut ledger, &config, &mut client, NOW).unwrap_err();
+    assert!(error.to_string().contains("exceeds anonymous budget"));
+    assert_eq!(client.requests(), 0);
+    assert!(ledger.work_keys().unwrap().is_empty());
+}
+
+#[test]
+fn moved_head_refresh_bypasses_cached_pr_detail() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut ledger = Ledger::open(temp.path().join("state")).unwrap();
+    ledger
+        .set_cursor(
+            &DiscoveryKey {
+                repository_id: ID,
+                resource: "discovery-v1:pull:7".into(),
+            },
+            mergemaster_executor::storage::DiscoveryCursor {
+                etag: "\"v1\"".into(),
+                response: Some(mergemaster_executor::storage::CachedResponse {
+                    path: format!("/repos/{NAME}/pulls/7"),
+                    json: serde_json::to_string(&Recorded::pull(7)).unwrap(),
+                    link: None,
+                }),
+            },
+        )
+        .unwrap();
+    let mut transport = moving_fork(&"e".repeat(40));
+    transport.conditional = true;
+    let (report, transport) = scan(&mut ledger, &enrollment(), transport, NOW);
+    assert_eq!(report.status, Status::DiscoveryComplete);
+    assert!(
+        transport
+            .calls
+            .iter()
+            .any(|(path, etag)| path == &format!("/repos/{NAME}/pulls/7") && etag.is_none())
+    );
+    assert_eq!(
+        ledger
+            .read(&key(7))
+            .unwrap()
+            .desired()
+            .unwrap()
+            .admission
+            .descriptor
+            .head,
+        "e".repeat(40)
+    );
+}
+
+#[test]
+fn moved_head_refresh_rechecks_state_identity_and_base() {
+    for case in ["closed", "wrong_id", "new_base"] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ledger = Ledger::open(temp.path().join("state")).unwrap();
+        scan(&mut ledger, &enrollment(), Recorded::new(), NOW);
+        let mut transport = moving_fork(&"e".repeat(40));
+        let path = format!("/repos/{NAME}/pulls/7");
+        let mut fresh: Value = serde_json::from_slice(&transport.responses[&path].body).unwrap();
+        match case {
+            "closed" => {
+                fresh["state"] = json!("closed");
+                fresh["merged"] = json!(true);
+            }
+            "wrong_id" => fresh["number"] = json!(99),
+            "new_base" => fresh["base"]["ref"] = json!("untrusted"),
+            _ => unreachable!(),
+        }
+        transport.responses.insert(path, response(&fresh));
+        let (report, _) = scan(&mut ledger, &enrollment(), transport, NOW + 61);
+        assert_eq!(report.not_run.len(), 1);
+        assert_eq!(report.not_run[0].pull_request, Some(7));
+        assert_eq!(ledger.read(&key(7)).unwrap().is_open(), case == "wrong_id");
+        assert!(ledger.read(&key(8)).unwrap().desired().is_some());
+    }
 }

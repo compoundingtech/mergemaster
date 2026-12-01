@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Add `mm-executor discover`: bounded GET-only conditional GitHub polling, protected-BASE enrollment, cached 304 pagination, durable rate backoff and PR/lane lifecycle cancellation through the ledger. Anonymous public reads cannot inherit publisher credentials; private enrollment without a narrowly scoped discovery credential is NOT RUN. This observation command never executes tasks or publishes evidence.
+- Add `mm-executor discover`: bounded GET-only conditional GitHub polling, protected-BASE enrollment, cached 304 pagination, durable rate backoff and PR/lane lifecycle cancellation through the ledger. Per-PR refusals and six-request sub-budgets isolate unhealthy subjects; moving heads get one fresh PR read. Anonymous configurations above 60 requests refuse before I/O and cannot inherit publisher credentials; private enrollment without a narrowly scoped discovery credential is NOT RUN. This observation command never executes tasks or publishes evidence.
 - Add the native executor's scheduling-only foundation: one private, daemon-locked atomic JSON ledger for immutable generations, coalescing, exact-custody start/recovery, closed-work cancellation, ETags and UTC occurrences. Prune completed work, retain only a schedule watermark and monotonic attempt counter, and verify bounded admission over long-lived streams. This library and its check do not enable an executor, sign observations or replace CI.
 
 ## [0.15.0] - 2026-11-27
