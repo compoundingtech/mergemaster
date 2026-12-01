@@ -7,6 +7,11 @@ use mergemaster_executor::discovery_http::{
     Client, CurlTransport, HttpError, MAX_BODY_BYTES, Response, Transport,
 };
 
+// A concurrent fork can retain another test's write-open script until exec,
+// despite CLOEXEC. Own fixture publication and process creation together.
+#[cfg(unix)]
+static FIXTURE_PROCESSES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Recorded {
     responses: VecDeque<Response>,
     calls: Vec<(String, Option<String>, u64)>,
@@ -274,6 +279,7 @@ fn mint_response_rejects_publisher_tokens_and_wider_authority() {
 #[cfg(unix)]
 #[test]
 fn inherited_authentication_and_curl_environment_are_scrubbed() {
+    let _fixture_processes = FIXTURE_PROCESSES.lock().unwrap();
     const MARKER: &str = "MERGEMASTER_HTTP_ENV_CHILD";
     if std::env::var_os(MARKER).is_none() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -353,6 +359,7 @@ mod subprocess {
 
     #[test]
     fn real_subprocess_checks_fixed_get_origin_env_config_and_secret_not_argv() {
+        let _fixture_processes = super::FIXTURE_PROCESSES.lock().unwrap();
         let (dir, path) = script(
             r#"
 [ "${GH_TOKEN-unset}" = unset ] || exit 21
@@ -394,6 +401,7 @@ printf 'HTTP/2 200\r\nETag: "fixture"\r\nX-RateLimit-Remaining: 59\r\n\r\n{"id":
 
     #[test]
     fn anonymous_subprocess_has_empty_auth_config_and_parses_interim_response() {
+        let _fixture_processes = super::FIXTURE_PROCESSES.lock().unwrap();
         let (_dir, path) = script(
             r#"
 config=$(/bin/cat)
@@ -409,6 +417,7 @@ printf 'HTTP/1.1 100 Continue\r\n\r\nHTTP/2 304\r\nETag: "cached"\r\n\r\n'
 
     #[test]
     fn subprocess_output_and_header_limits_are_enforced() {
+        let _fixture_processes = super::FIXTURE_PROCESSES.lock().unwrap();
         for (body, expected) in [
             (
                 "printf 'HTTP/2 200\\r\\n\\r\\n'; /bin/head -c 4300000 /dev/zero",
@@ -440,6 +449,7 @@ printf 'HTTP/1.1 100 Continue\r\n\r\nHTTP/2 304\r\nETag: "cached"\r\n\r\n'
 
     #[test]
     fn subprocess_deadline_is_enforced_even_when_executable_ignores_curl_flags() {
+        let _fixture_processes = super::FIXTURE_PROCESSES.lock().unwrap();
         let (_dir, path) = script("exec /bin/sleep 10");
         let mut transport = CurlTransport::anonymous(path).unwrap();
         let start = Instant::now();
@@ -448,8 +458,22 @@ printf 'HTTP/1.1 100 Continue\r\n\r\nHTTP/2 304\r\nETag: "cached"\r\n\r\n'
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn write_open_fixture_refuses_until_its_writer_is_closed() {
+        let _fixture_processes = super::FIXTURE_PROCESSES.lock().unwrap();
+        let (_dir, path) = script("printf 'HTTP/2 200\\r\\n\\r\\n{}'");
+        let writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let mut transport = CurlTransport::anonymous(path).unwrap();
+        let error = transport.get("/repos/a/b", None, 2).unwrap_err();
+        assert!(error.to_string().contains("os error 26"), "{error}");
+        drop(writer);
+        assert_eq!(transport.get("/repos/a/b", None, 2).unwrap().status, 200);
+    }
+
     #[test]
     fn deadline_covers_executable_that_closes_stdout_before_exiting() {
+        let _fixture_processes = super::FIXTURE_PROCESSES.lock().unwrap();
         let (_dir, path) = script("printf 'HTTP/2 200\\r\\n\\r\\n'; exec 1>&-; exec /bin/sleep 10");
         let mut transport = CurlTransport::anonymous(path).unwrap();
         let start = Instant::now();
