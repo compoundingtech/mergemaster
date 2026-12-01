@@ -279,8 +279,8 @@ fn mint_response_rejects_publisher_tokens_and_wider_authority() {
 #[cfg(unix)]
 #[test]
 fn inherited_authentication_and_curl_environment_are_scrubbed() {
-    let _fixture_processes = FIXTURE_PROCESSES.lock().unwrap();
     const MARKER: &str = "MERGEMASTER_HTTP_ENV_CHILD";
+    let _fixture_processes = FIXTURE_PROCESSES.lock().unwrap();
     if std::env::var_os(MARKER).is_none() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
